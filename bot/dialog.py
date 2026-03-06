@@ -1,4 +1,5 @@
 import os
+import re
 from collections import defaultdict
 from openai import OpenAI
 from bot.sheets import get_tariffs
@@ -20,6 +21,8 @@ SYSTEM_PROMPT = """Ты — вежливый и профессиональный
 Когда соберёшь достаточно информации — порекомендуй конкретный тариф из списка ниже и объясни почему он подходит.
 Если клиент сомневается — отработай возражения.
 
+Когда клиент окончательно согласился с конкретным тарифом — добавь в самый конец ответа тег [[CONFIRMED:Название тарифа]], например [[CONFIRMED:Бизнес]]. Тег должен быть последним в сообщении, без пробелов и переносов после него. Не добавляй тег, пока клиент не подтвердил выбор явно.
+
 Доступные тарифы:
 {tariffs}"""
 
@@ -31,7 +34,7 @@ def get_client() -> OpenAI:
     )
 
 
-def chat(user_id: int, user_message: str) -> str:
+def chat(user_id: int, user_message: str) -> tuple[str, str | None]:
     history = _histories[user_id]
     history.append({"role": "user", "content": user_message})
 
@@ -45,7 +48,14 @@ def chat(user_id: int, user_message: str) -> str:
 
     reply = response.choices[0].message.content
     history.append({"role": "assistant", "content": reply})
-    return reply
+
+    confirmed_tariff = None
+    match = re.search(r"\[\[CONFIRMED:([^\]]+)\]\]", reply)
+    if match:
+        confirmed_tariff = match.group(1).strip()
+        reply = reply[:match.start()].strip()
+
+    return reply, confirmed_tariff
 
 
 def reset(user_id: int) -> None:

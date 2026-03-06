@@ -1,4 +1,5 @@
 import logging
+import os
 from aiogram import Router
 from aiogram.enums import ChatAction
 from aiogram.filters import CommandStart, Command
@@ -28,5 +29,19 @@ async def reset(message: Message) -> None:
 async def handle_message(message: Message) -> None:
     logger.info("Message from %s: %s", message.from_user.id, message.text)
     await message.bot.send_chat_action(message.chat.id, ChatAction.TYPING)
-    reply = dialog.chat(message.from_user.id, message.text or "")
+    reply, confirmed_tariff = dialog.chat(message.from_user.id, message.text or "")
+
+    if confirmed_tariff:
+        user = message.from_user
+        name = user.full_name
+        username = f"@{user.username}" if user.username else "без username"
+        admin_text = (
+            f"Новая заявка на тариф!\n\n"
+            f"Тариф: {confirmed_tariff}\n"
+            f"Имя: {name}\n"
+            f"Username: {username}\n"
+            f"ID: {user.id}"
+        )
+        await message.bot.send_message(os.environ["ADMIN_ID"], admin_text)
+
     await message.answer(reply)
