@@ -36,13 +36,25 @@ async def reset(message: Message) -> None:
 async def handle_message(message: Message) -> None:
     logger.info("Message from %s: %s", message.from_user.id, message.text)
     await message.bot.send_chat_action(message.chat.id, ChatAction.TYPING)
-    reply, confirmed_tariff = dialog.chat(message.from_user.id, message.text or "")
+
+    try:
+        reply, confirmed_tariff = await dialog.chat(message.from_user.id, message.text or "")
+    except Exception as e:
+        logger.error("Ошибка при обращении к LLM: %s", e)
+        await message.answer("Произошла ошибка. Попробуйте повторить сообщение чуть позже.")
+        return
 
     if confirmed_tariff:
         user = message.from_user
         name = user.full_name
         username = f"@{user.username}" if user.username else "без username"
-        summary = dialog.summarize(user.id)
+
+        try:
+            summary = await dialog.summarize(user.id)
+        except Exception as e:
+            logger.error("Ошибка при генерации саммари: %s", e)
+            summary = "Не удалось сгенерировать саммари."
+
         admin_text = (
             f"Новая заявка на тариф!\n\n"
             f"Тариф: {confirmed_tariff}\n"
@@ -51,7 +63,12 @@ async def handle_message(message: Message) -> None:
             f"ID: {user.id}\n\n"
             f"О клиенте:\n{summary}"
         )
-        await message.bot.send_message(os.environ["ADMIN_ID"], admin_text)
+
+        try:
+            await message.bot.send_message(os.environ["ADMIN_ID"], admin_text)
+        except Exception as e:
+            logger.error("Ошибка отправки уведомления админу: %s", e)
+
         await message.answer(
             "Отлично! Наш менеджер свяжется с вами в ближайшее время. Спасибо за обращение!"
         )

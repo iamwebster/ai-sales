@@ -1,10 +1,12 @@
 import os
 import re
 from collections import defaultdict
-from openai import OpenAI
+from openai import AsyncOpenAI
 from bot.sheets import get_tariffs
 
 _histories: dict[int, list[dict]] = defaultdict(list)
+_client: AsyncOpenAI | None = None
+MAX_HISTORY = 20
 
 SYSTEM_PROMPT = """Ты — вежливый и профессиональный менеджер по продажам.
 Твоя единственная задача — помочь клиенту выбрать подходящий тариф из списка ниже.
@@ -29,27 +31,33 @@ SYSTEM_PROMPT = """Ты — вежливый и профессиональный
 {tariffs}"""
 
 
-def get_client() -> OpenAI:
-    return OpenAI(
-        base_url="https://openrouter.ai/api/v1",
-        api_key=os.environ["OPENROUTER_API_KEY"],
-    )
+def _get_client() -> AsyncOpenAI:
+    global _client
+    if _client is None:
+        _client = AsyncOpenAI(
+            base_url="https://openrouter.ai/api/v1",
+            api_key=os.environ["OPENROUTER_API_KEY"],
+        )
+    return _client
 
 
-def chat(user_id: int, user_message: str) -> tuple[str, str | None]:
+async def chat(user_id: int, user_message: str) -> tuple[str, str | None]:
     history = _histories[user_id]
     history.append({"role": "user", "content": user_message})
 
     tariffs = get_tariffs()
     system = SYSTEM_PROMPT.format(tariffs=tariffs)
 
-    response = get_client().chat.completions.create(
+    response = await _get_client().chat.completions.create(
         model="openai/gpt-4o",
         messages=[{"role": "system", "content": system}] + history,
     )
 
     reply = response.choices[0].message.content
     history.append({"role": "assistant", "content": reply})
+
+    if len(history) > MAX_HISTORY:
+        _histories[user_id] = history[-MAX_HISTORY:]
 
     confirmed_tariff = None
     match = re.search(r"\[\[CONFIRMED:([^\]]+)\]\]", reply)
@@ -60,9 +68,9 @@ def chat(user_id: int, user_message: str) -> tuple[str, str | None]:
     return reply, confirmed_tariff
 
 
-def summarize(user_id: int) -> str:
+async def summarize(user_id: int) -> str:
     history = _histories[user_id]
-    response = get_client().chat.completions.create(
+    response = await _get_client().chat.completions.create(
         model="openai/gpt-4o",
         messages=[
             {
