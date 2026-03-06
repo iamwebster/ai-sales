@@ -42,7 +42,7 @@ def chat(user_id: int, user_message: str) -> tuple[str, str | None]:
     system = SYSTEM_PROMPT.format(tariffs=tariffs)
 
     response = get_client().chat.completions.create(
-        model="openai/gpt-4o-mini",
+        model="openai/gpt-4o",
         messages=[{"role": "system", "content": system}] + history,
     )
 
@@ -61,7 +61,7 @@ def chat(user_id: int, user_message: str) -> tuple[str, str | None]:
 def summarize(user_id: int) -> str:
     history = _histories[user_id]
     response = get_client().chat.completions.create(
-        model="openai/gpt-4o-mini",
+        model="openai/gpt-4o",
         messages=[
             {
                 "role": "system",
