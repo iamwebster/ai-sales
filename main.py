@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 
 async def main() -> None:
     load_dotenv()
-    bot = Bot(token=os.environ["BOT_TOKEN"], default=DefaultBotProperties(parse_mode=ParseMode.MARKDOWN))
+    bot = Bot(token=os.environ["BOT_TOKEN"], default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
     dp.include_router(router)
     await dp.start_polling(bot)
