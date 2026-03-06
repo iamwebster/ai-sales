@@ -5,15 +5,16 @@ Telegram-бот, который работает как ИИ-менеджер п
 ## Как это работает
 
 1. Пользователь пишет боту в Telegram
-2. Бот ведёт естественный диалог — задаёт уточняющие вопросы (размер команды, задачи, бюджет)
+2. Бот ведёт сдержанный профессиональный диалог — задаёт по одному уточняющему вопросу (тип заведения, количество точек, объём заказов, бюджет)
 3. Когда информации достаточно — рекомендует тариф и отрабатывает возражения
-4. Тарифы читаются из Google Sheets, кэшируются на 5 минут
+4. Когда клиент подтверждает выбор — бот уведомляет админа с саммари по клиенту
+5. Тарифы читаются из Google Sheets, кэшируются на 5 минут
 
 ## Стек
 
 - Python 3.14
 - [aiogram 3](https://docs.aiogram.dev/) — Telegram bot framework
-- [OpenRouter](https://openrouter.ai/) (openai SDK) — LLM, модель `openai/gpt-4o-mini`
+- [OpenRouter](https://openrouter.ai/) (openai SDK) — LLM, модель `openai/gpt-4o`
 - [gspread](https://gspread.readthedocs.io/) + google-auth — чтение Google Sheets
 - python-dotenv — переменные окружения
 - uv — управление зависимостями
@@ -24,7 +25,7 @@ Telegram-бот, который работает как ИИ-менеджер п
 main.py               # Точка входа, запуск бота
 bot/
   handlers.py         # Telegram-хендлеры (/start, /reset, обычные сообщения)
-  dialog.py           # Логика диалога: system prompt, история, вызов LLM
+  dialog.py           # Логика диалога: system prompt, история, вызов LLM, саммари
   sheets.py           # Чтение тарифов из Google Sheets с кэшем
 google_credentials.json  # Service account ключ (в .gitignore, не в репо)
 .env                  # Секреты (в .gitignore, не в репо)
@@ -38,6 +39,7 @@ google_credentials.json  # Service account ключ (в .gitignore, не в ре
 BOT_TOKEN=            # Telegram bot token (BotFather)
 OPENROUTER_API_KEY=   # API ключ OpenRouter
 GOOGLE_SHEETS_ID=     # ID Google таблицы из URL
+ADMIN_ID=             # Telegram ID админа для получения заявок
 ```
 
 ## Google Sheets
@@ -75,8 +77,19 @@ python main.py
 - `/start` — начать диалог (сбрасывает историю)
 - `/reset` — сбросить диалог и начать заново
 
+## Уведомление админа
+
+Когда клиент подтверждает тариф, бот отправляет сообщение на `ADMIN_ID`:
+- выбранный тариф
+- имя, username, Telegram ID клиента
+- саммари диалога (тип заведения, количество точек, объём заказов, бюджет и т.д.)
+
+Саммари генерируется отдельным LLM-запросом на основе истории диалога.
+
 ## Архитектурные детали
 
 - История диалога хранится в памяти (`dict[user_id -> messages]`), при рестарте бота сбрасывается
 - System prompt строится динамически: в него подставляются тарифы из Sheets
+- Форматирование ответов — HTML (`<b>`, `<i>`), parse_mode задан глобально в Bot
+- Защита от prompt injection — явные правила в system prompt
 - LLM вызывается синхронно (openai SDK) внутри async-хендлера — при высокой нагрузке может блокировать event loop
