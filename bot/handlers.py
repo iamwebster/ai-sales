@@ -1,5 +1,6 @@
 import logging
 from aiogram import Router
+from aiogram.enums import ChatAction
 from aiogram.filters import CommandStart, Command
 from aiogram.types import Message
 from bot import dialog
@@ -26,5 +27,6 @@ async def reset(message: Message) -> None:
 @router.message()
 async def handle_message(message: Message) -> None:
     logger.info("Message from %s: %s", message.from_user.id, message.text)
+    await message.bot.send_chat_action(message.chat.id, ChatAction.TYPING)
     reply = dialog.chat(message.from_user.id, message.text or "")
     await message.answer(reply)
