@@ -1,0 +1,30 @@
+import logging
+from aiogram import Router
+from aiogram.filters import CommandStart, Command
+from aiogram.types import Message
+from bot import dialog
+
+logger = logging.getLogger(__name__)
+router = Router()
+
+
+@router.message(CommandStart())
+async def start(message: Message) -> None:
+    dialog.reset(message.from_user.id)
+    await message.answer(
+        "Привет! Я помогу подобрать подходящий тариф для вашего бизнеса.\n"
+        "Расскажите немного о себе — чем занимаетесь и какие задачи хотите решить?"
+    )
+
+
+@router.message(Command("reset"))
+async def reset(message: Message) -> None:
+    dialog.reset(message.from_user.id)
+    await message.answer("Диалог сброшен. Начнём сначала — расскажите о ваших задачах.")
+
+
+@router.message()
+async def handle_message(message: Message) -> None:
+    logger.info("Message from %s: %s", message.from_user.id, message.text)
+    reply = dialog.chat(message.from_user.id, message.text or "")
+    await message.answer(reply)
