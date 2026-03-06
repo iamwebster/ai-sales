@@ -52,5 +52,9 @@ async def handle_message(message: Message) -> None:
             f"О клиенте:\n{summary}"
         )
         await message.bot.send_message(os.environ["ADMIN_ID"], admin_text)
+        await message.answer(
+            "Отлично! Наш менеджер свяжется с вами в ближайшее время. Спасибо за обращение!"
+        )
+        return
 
     await message.answer(reply)
