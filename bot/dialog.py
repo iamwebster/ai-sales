@@ -58,5 +58,26 @@ def chat(user_id: int, user_message: str) -> tuple[str, str | None]:
     return reply, confirmed_tariff
 
 
+def summarize(user_id: int) -> str:
+    history = _histories[user_id]
+    response = get_client().chat.completions.create(
+        model="openai/gpt-4o-mini",
+        messages=[
+            {
+                "role": "system",
+                "content": (
+                    "Ты — помощник, который составляет краткое саммари диалога для менеджера по продажам. "
+                    "Извлеки только ключевые факты о клиенте: количество локаций, тип заведения, "
+                    "объём заказов, бюджет, пожелания по функционалу и любую другую важную информацию. "
+                    "Пиши кратко, по пунктам, без вводных фраз. Только факты."
+                ),
+            },
+            *history,
+            {"role": "user", "content": "Составь саммари по клиенту на основе нашего диалога."},
+        ],
+    )
+    return response.choices[0].message.content
+
+
 def reset(user_id: int) -> None:
     _histories[user_id] = []

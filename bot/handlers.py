@@ -42,12 +42,14 @@ async def handle_message(message: Message) -> None:
         user = message.from_user
         name = user.full_name
         username = f"@{user.username}" if user.username else "без username"
+        summary = dialog.summarize(user.id)
         admin_text = (
             f"Новая заявка на тариф!\n\n"
             f"Тариф: {confirmed_tariff}\n"
             f"Имя: {name}\n"
             f"Username: {username}\n"
-            f"ID: {user.id}"
+            f"ID: {user.id}\n\n"
+            f"О клиенте:\n{summary}"
         )
         await message.bot.send_message(os.environ["ADMIN_ID"], admin_text)
 
