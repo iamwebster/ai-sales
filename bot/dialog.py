@@ -69,7 +69,7 @@ async def chat(user_id: int, user_message: str) -> tuple[str, str | None]:
     system = SYSTEM_PROMPT.format(tariffs=tariffs)
 
     response = await _get_client().chat.completions.create(
-        model="openai/gpt-4o",
+        model="anthropic/claude-sonnet-4.6",
         messages=[{"role": "system", "content": system}] + history,
     )
 
@@ -92,7 +92,7 @@ async def chat(user_id: int, user_message: str) -> tuple[str, str | None]:
 async def summarize(user_id: int) -> str:
     history = _histories[user_id]
     response = await _get_client().chat.completions.create(
-        model="openai/gpt-4o",
+        model="anthropic/claude-sonnet-4.6",
         messages=[
             {
                 "role": "system",
@@ -107,8 +107,12 @@ async def summarize(user_id: int) -> str:
             {"role": "user", "content": "Составь саммари по клиенту на основе нашего диалога."},
         ],
     )
-    return response.choices[0].message.content
+    return _md_to_html(response.choices[0].message.content)
 
 
 def reset(user_id: int) -> None:
     _histories[user_id] = []
+
+
+def inject_assistant_message(user_id: int, content: str) -> None:
+    _histories[user_id].append({"role": "assistant", "content": content})
