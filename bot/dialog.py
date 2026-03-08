@@ -124,6 +124,10 @@ async def summarize(user_id: int) -> str:
     return _md_to_html(response.choices[0].message.content)
 
 
+def has_history(user_id: int) -> bool:
+    return len(_histories[user_id]) > 0
+
+
 def reset(user_id: int) -> None:
     _histories[user_id] = []
 
