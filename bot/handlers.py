@@ -1,7 +1,7 @@
 import logging
 import os
 from aiogram import Router, F
-from aiogram.enums import ChatAction
+from aiogram.enums import ChatAction, ChatType
 from aiogram.filters import CommandStart, Command
 from aiogram.types import Message
 from bot import dialog, transcribe
@@ -23,14 +23,14 @@ WELCOME_MESSAGE = (
 )
 
 
-@router.message(CommandStart())
+@router.message(CommandStart(), F.chat.type == ChatType.PRIVATE)
 async def start(message: Message) -> None:
     dialog.reset(message.from_user.id)
     dialog.inject_assistant_message(message.from_user.id, WELCOME_MESSAGE)
     await message.answer(WELCOME_MESSAGE)
 
 
-@router.message(Command("reset"))
+@router.message(Command("reset"), F.chat.type == ChatType.PRIVATE)
 async def reset(message: Message) -> None:
     dialog.reset(message.from_user.id)
     await message.answer("Диалог сброшен. Начнём сначала — расскажите о ваших задачах.")
@@ -66,7 +66,7 @@ async def _notify_admin(message: Message, confirmed_tariff: str | None = None) -
         logger.error("Ошибка отправки уведомления админу: %s", e)
 
 
-@router.message(F.voice)
+@router.message(F.voice, F.chat.type == ChatType.PRIVATE)
 async def handle_voice(message: Message) -> None:
     await message.bot.send_chat_action(message.chat.id, ChatAction.TYPING)
 
@@ -94,7 +94,7 @@ async def handle_voice(message: Message) -> None:
         await _notify_admin(message, confirmed_tariff)
 
 
-@router.message()
+@router.message(F.chat.type == ChatType.PRIVATE)
 async def handle_message(message: Message) -> None:
     logger.info("Message from %s: %s", message.from_user.id, message.text)
     await message.bot.send_chat_action(message.chat.id, ChatAction.TYPING)
