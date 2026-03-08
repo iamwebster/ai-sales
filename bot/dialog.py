@@ -47,6 +47,8 @@ SYSTEM_PROMPT = """Ты — вежливый и профессиональный
 
 Когда клиент окончательно согласился с конкретным тарифом — добавь в самый конец ответа тег [[CONFIRMED:Название тарифа]], например [[CONFIRMED:Бизнес]]. Тег должен быть последним в сообщении, без пробелов и переносов после него. Не добавляй тег, пока клиент не подтвердил выбор явно.
 
+Если клиент просит связаться с менеджером, оставляет контактные данные или хочет живого общения — скажи, что передаёшь информацию, и добавь в самый конец ответа тег [[TRANSFER]]. Тег должен быть последним в сообщении, без пробелов и переносов после него.
+
 Доступные тарифы:
 {tariffs}"""
 
@@ -61,7 +63,7 @@ def _get_client() -> AsyncOpenAI:
     return _client
 
 
-async def chat(user_id: int, user_message: str) -> tuple[str, str | None]:
+async def chat(user_id: int, user_message: str) -> tuple[str, str | None, bool]:
     history = _histories[user_id]
     history.append({"role": "user", "content": user_message})
 
@@ -80,13 +82,20 @@ async def chat(user_id: int, user_message: str) -> tuple[str, str | None]:
         _histories[user_id] = history[-MAX_HISTORY:]
 
     confirmed_tariff = None
+    transfer = False
+
     match = re.search(r"\[\[CONFIRMED:([^\]]+)\]\]", reply)
     if match:
         confirmed_tariff = match.group(1).strip()
         reply = reply[:match.start()].strip()
 
+    match = re.search(r"\[\[TRANSFER\]\]", reply)
+    if match:
+        transfer = True
+        reply = reply[:match.start()].strip()
+
     reply = _md_to_html(reply)
-    return reply, confirmed_tariff
+    return reply, confirmed_tariff, transfer
 
 
 async def summarize(user_id: int) -> str:

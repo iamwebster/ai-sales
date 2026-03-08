@@ -36,7 +36,7 @@ async def reset(message: Message) -> None:
     await message.answer("Диалог сброшен. Начнём сначала — расскажите о ваших задачах.")
 
 
-async def _notify_admin(message: Message, confirmed_tariff: str) -> None:
+async def _notify_admin(message: Message, confirmed_tariff: str | None = None) -> None:
     user = message.from_user
     name = user.full_name
     username = f"@{user.username}" if user.username else "без username"
@@ -47,9 +47,13 @@ async def _notify_admin(message: Message, confirmed_tariff: str) -> None:
         logger.error("Ошибка при генерации саммари: %s", e)
         summary = "Не удалось сгенерировать саммари."
 
+    if confirmed_tariff:
+        header = f"<b>Новая заявка на тариф!</b>\n\n<b>Тариф:</b> {confirmed_tariff}\n"
+    else:
+        header = "<b>Клиент хочет связаться с менеджером</b>\n\n"
+
     admin_text = (
-        f"<b>Новая заявка на тариф!</b>\n\n"
-        f"<b>Тариф:</b> {confirmed_tariff}\n"
+        f"{header}"
         f"<b>Имя:</b> {name}\n"
         f"<b>Username:</b> {username}\n"
         f"<b>ID:</b> {user.id}\n\n"
@@ -60,8 +64,6 @@ async def _notify_admin(message: Message, confirmed_tariff: str) -> None:
         await message.bot.send_message(os.environ["ADMIN_ID"], admin_text)
     except Exception as e:
         logger.error("Ошибка отправки уведомления админу: %s", e)
-
-    await message.answer("Отлично! Наш менеджер свяжется с вами в ближайшее время. Спасибо за обращение!")
 
 
 @router.message(F.voice)
@@ -80,17 +82,16 @@ async def handle_voice(message: Message) -> None:
     logger.info("Transcribed voice from %s: %s", message.from_user.id, text)
 
     try:
-        reply, confirmed_tariff = await dialog.chat(message.from_user.id, text)
+        reply, confirmed_tariff, transfer = await dialog.chat(message.from_user.id, text)
     except Exception as e:
         logger.error("Ошибка при обращении к LLM: %s", e)
         await message.answer("Произошла ошибка. Попробуйте повторить сообщение чуть позже.")
         return
 
-    if confirmed_tariff:
-        await _notify_admin(message, confirmed_tariff)
-        return
-
     await message.answer(reply)
+
+    if confirmed_tariff or transfer:
+        await _notify_admin(message, confirmed_tariff)
 
 
 @router.message()
@@ -99,14 +100,13 @@ async def handle_message(message: Message) -> None:
     await message.bot.send_chat_action(message.chat.id, ChatAction.TYPING)
 
     try:
-        reply, confirmed_tariff = await dialog.chat(message.from_user.id, message.text or "")
+        reply, confirmed_tariff, transfer = await dialog.chat(message.from_user.id, message.text or "")
     except Exception as e:
         logger.error("Ошибка при обращении к LLM: %s", e)
         await message.answer("Произошла ошибка. Попробуйте повторить сообщение чуть позже.")
         return
 
-    if confirmed_tariff:
-        await _notify_admin(message, confirmed_tariff)
-        return
-
     await message.answer(reply)
+
+    if confirmed_tariff or transfer:
+        await _notify_admin(message, confirmed_tariff)
