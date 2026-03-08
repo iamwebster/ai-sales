@@ -9,6 +9,8 @@ from bot import dialog, transcribe
 logger = logging.getLogger(__name__)
 router = Router()
 
+_processing: set[int] = set()
+
 
 WELCOME_MESSAGE = (
     "Привет! 👋\n\n"
@@ -68,45 +70,59 @@ async def _notify_admin(message: Message, confirmed_tariff: str | None = None) -
 
 @router.message(F.voice, F.chat.type == ChatType.PRIVATE)
 async def handle_voice(message: Message) -> None:
-    await message.bot.send_chat_action(message.chat.id, ChatAction.TYPING)
-
-    try:
-        file = await message.bot.get_file(message.voice.file_id)
-        buffer = await message.bot.download_file(file.file_path)
-        text = await transcribe.transcribe(buffer.read())
-    except Exception as e:
-        logger.error("Ошибка транскрибации: %s", e)
-        await message.answer("Не удалось распознать голосовое сообщение. Попробуйте написать текстом.")
+    user_id = message.from_user.id
+    if user_id in _processing:
         return
-
-    logger.info("Transcribed voice from %s: %s", message.from_user.id, text)
-
+    _processing.add(user_id)
     try:
-        reply, confirmed_tariff, transfer = await dialog.chat(message.from_user.id, text)
-    except Exception as e:
-        logger.error("Ошибка при обращении к LLM: %s", e)
-        await message.answer("Произошла ошибка. Попробуйте повторить сообщение чуть позже.")
-        return
+        await message.bot.send_chat_action(message.chat.id, ChatAction.TYPING)
 
-    await message.answer(reply)
+        try:
+            file = await message.bot.get_file(message.voice.file_id)
+            buffer = await message.bot.download_file(file.file_path)
+            text = await transcribe.transcribe(buffer.read())
+        except Exception as e:
+            logger.error("Ошибка транскрибации: %s", e)
+            await message.answer("Не удалось распознать голосовое сообщение. Попробуйте написать текстом.")
+            return
 
-    if confirmed_tariff or transfer:
-        await _notify_admin(message, confirmed_tariff)
+        logger.info("Transcribed voice from %s: %s", user_id, text)
+
+        try:
+            reply, confirmed_tariff, transfer = await dialog.chat(user_id, text)
+        except Exception as e:
+            logger.error("Ошибка при обращении к LLM: %s", e)
+            await message.answer("Произошла ошибка. Попробуйте повторить сообщение чуть позже.")
+            return
+
+        await message.answer(reply)
+
+        if confirmed_tariff or transfer:
+            await _notify_admin(message, confirmed_tariff)
+    finally:
+        _processing.discard(user_id)
 
 
 @router.message(F.chat.type == ChatType.PRIVATE)
 async def handle_message(message: Message) -> None:
-    logger.info("Message from %s: %s", message.from_user.id, message.text)
-    await message.bot.send_chat_action(message.chat.id, ChatAction.TYPING)
-
-    try:
-        reply, confirmed_tariff, transfer = await dialog.chat(message.from_user.id, message.text or "")
-    except Exception as e:
-        logger.error("Ошибка при обращении к LLM: %s", e)
-        await message.answer("Произошла ошибка. Попробуйте повторить сообщение чуть позже.")
+    user_id = message.from_user.id
+    if user_id in _processing:
         return
+    _processing.add(user_id)
+    try:
+        logger.info("Message from %s: %s", user_id, message.text)
+        await message.bot.send_chat_action(message.chat.id, ChatAction.TYPING)
 
-    await message.answer(reply)
+        try:
+            reply, confirmed_tariff, transfer = await dialog.chat(user_id, message.text or "")
+        except Exception as e:
+            logger.error("Ошибка при обращении к LLM: %s", e)
+            await message.answer("Произошла ошибка. Попробуйте повторить сообщение чуть позже.")
+            return
 
-    if confirmed_tariff or transfer:
-        await _notify_admin(message, confirmed_tariff)
+        await message.answer(reply)
+
+        if confirmed_tariff or transfer:
+            await _notify_admin(message, confirmed_tariff)
+    finally:
+        _processing.discard(user_id)
