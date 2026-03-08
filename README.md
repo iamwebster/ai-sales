@@ -42,7 +42,7 @@ BOT_TOKEN=            # Telegram bot token (BotFather)
 OPENROUTER_API_KEY=   # API ключ OpenRouter
 GROQ_API_KEY=         # API ключ Groq (транскрибация голоса)
 GOOGLE_SHEETS_ID=     # ID Google таблицы из URL
-ADMIN_ID=             # Telegram ID админа для получения заявок
+GROUP_ID=             # Telegram ID группы для получения заявок (отрицательное число)
 ```
 
 ## Google Sheets
@@ -82,7 +82,7 @@ python main.py
 
 ## Уведомление админа
 
-Когда клиент подтверждает тариф, бот отправляет сообщение на `ADMIN_ID`:
+Когда клиент подтверждает тариф, бот отправляет сообщение в группу (`GROUP_ID`):
 - выбранный тариф
 - имя, username, Telegram ID клиента
 - саммари диалога (тип заведения, количество точек, объём заказов, бюджет и т.д.)
@@ -98,5 +98,5 @@ python main.py
 - System prompt строится динамически: в него подставляются тарифы из Sheets
 - Форматирование ответов — HTML (`<b>`, `<i>`), parse_mode задан глобально в Bot; постобработка в `dialog.py` конвертирует Markdown в HTML на случай нарушения промпта моделью
 - Защита от prompt injection — явные правила в system prompt
-- При старте валидируются все обязательные переменные окружения (`BOT_TOKEN`, `OPENROUTER_API_KEY`, `GOOGLE_SHEETS_ID`, `ADMIN_ID`)
+- При старте валидируются все обязательные переменные окружения (`BOT_TOKEN`, `OPENROUTER_API_KEY`, `GOOGLE_SHEETS_ID`, `GROUP_ID`)
 - Ошибки LLM и Google Sheets обрабатываются: пользователь получает понятное сообщение, бот не падает; Sheets при ошибке отдаёт устаревший кэш если он есть

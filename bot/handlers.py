@@ -61,7 +61,7 @@ async def _notify_admin(message: Message, confirmed_tariff: str | None = None) -
     )
 
     try:
-        await message.bot.send_message(os.environ["ADMIN_ID"], admin_text)
+        await message.bot.send_message(os.environ["GROUP_ID"], admin_text)
     except Exception as e:
         logger.error("Ошибка отправки уведомления админу: %s", e)
 
