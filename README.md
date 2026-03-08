@@ -98,5 +98,5 @@ python main.py
 - System prompt строится динамически: в него подставляются тарифы из Sheets
 - Форматирование ответов — HTML (`<b>`, `<i>`), parse_mode задан глобально в Bot; постобработка в `dialog.py` конвертирует Markdown в HTML на случай нарушения промпта моделью
 - Защита от prompt injection — явные правила в system prompt
-- При старте валидируются все обязательные переменные окружения (`BOT_TOKEN`, `OPENROUTER_API_KEY`, `GOOGLE_SHEETS_ID`, `GROUP_ID`)
+- При старте валидируются все обязательные переменные окружения (`BOT_TOKEN`, `OPENROUTER_API_KEY`, `GROQ_API_KEY`, `GOOGLE_SHEETS_ID`, `GROUP_ID`)
 - Ошибки LLM и Google Sheets обрабатываются: пользователь получает понятное сообщение, бот не падает; Sheets при ошибке отдаёт устаревший кэш если он есть
