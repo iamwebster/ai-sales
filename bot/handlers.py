@@ -36,13 +36,6 @@ async def reset(message: Message) -> None:
     await message.answer("Диалог сброшен. Начнём сначала — расскажите о ваших задачах.")
 
 
-async def _ensure_welcome(message: Message) -> None:
-    """Отправляет приветствие если история пустая (первое сообщение или после рестарта)."""
-    if not dialog.has_history(message.from_user.id):
-        await message.answer(WELCOME_MESSAGE)
-        dialog.inject_assistant_message(message.from_user.id, WELCOME_MESSAGE)
-
-
 async def _notify_admin(message: Message, confirmed_tariff: str | None = None) -> None:
     user = message.from_user
     name = user.full_name
@@ -75,7 +68,6 @@ async def _notify_admin(message: Message, confirmed_tariff: str | None = None) -
 
 @router.message(F.voice, F.chat.type == ChatType.PRIVATE)
 async def handle_voice(message: Message) -> None:
-    await _ensure_welcome(message)
     await message.bot.send_chat_action(message.chat.id, ChatAction.TYPING)
 
     try:
@@ -105,7 +97,6 @@ async def handle_voice(message: Message) -> None:
 @router.message(F.chat.type == ChatType.PRIVATE)
 async def handle_message(message: Message) -> None:
     logger.info("Message from %s: %s", message.from_user.id, message.text)
-    await _ensure_welcome(message)
     await message.bot.send_chat_action(message.chat.id, ChatAction.TYPING)
 
     try:
