@@ -14,7 +14,8 @@ Telegram-бот, который работает как ИИ-менеджер п
 
 - Python 3.14
 - [aiogram 3](https://docs.aiogram.dev/) — Telegram bot framework
-- [OpenRouter](https://openrouter.ai/) (openai SDK) — LLM, модель `openai/gpt-4o`
+- [OpenRouter](https://openrouter.ai/) (openai SDK) — LLM, модель `anthropic/claude-sonnet-4.6`
+- [Groq](https://groq.com/) — транскрибация голосовых сообщений (Whisper large-v3)
 - [gspread](https://gspread.readthedocs.io/) + google-auth — чтение Google Sheets
 - python-dotenv — переменные окружения
 - uv — управление зависимостями
@@ -24,8 +25,9 @@ Telegram-бот, который работает как ИИ-менеджер п
 ```
 main.py               # Точка входа, запуск бота
 bot/
-  handlers.py         # Telegram-хендлеры (/start, /reset, обычные сообщения)
+  handlers.py         # Telegram-хендлеры (/start, /reset, текст, голос)
   dialog.py           # Логика диалога: system prompt, история, вызов LLM, саммари
+  transcribe.py       # Транскрибация голосовых сообщений через Groq Whisper
   sheets.py           # Чтение тарифов из Google Sheets с кэшем
 google_credentials.json  # Service account ключ (в .gitignore, не в репо)
 .env                  # Секреты (в .gitignore, не в репо)
@@ -38,6 +40,7 @@ google_credentials.json  # Service account ключ (в .gitignore, не в ре
 ```
 BOT_TOKEN=            # Telegram bot token (BotFather)
 OPENROUTER_API_KEY=   # API ключ OpenRouter
+GROQ_API_KEY=         # API ключ Groq (транскрибация голоса)
 GOOGLE_SHEETS_ID=     # ID Google таблицы из URL
 ADMIN_ID=             # Telegram ID админа для получения заявок
 ```

@@ -1,10 +1,10 @@
 import logging
 import os
-from aiogram import Router
+from aiogram import Router, F
 from aiogram.enums import ChatAction
 from aiogram.filters import CommandStart, Command
 from aiogram.types import Message
-from bot import dialog
+from bot import dialog, transcribe
 
 logger = logging.getLogger(__name__)
 router = Router()
@@ -36,6 +36,63 @@ async def reset(message: Message) -> None:
     await message.answer("Диалог сброшен. Начнём сначала — расскажите о ваших задачах.")
 
 
+async def _notify_admin(message: Message, confirmed_tariff: str) -> None:
+    user = message.from_user
+    name = user.full_name
+    username = f"@{user.username}" if user.username else "без username"
+
+    try:
+        summary = await dialog.summarize(user.id)
+    except Exception as e:
+        logger.error("Ошибка при генерации саммари: %s", e)
+        summary = "Не удалось сгенерировать саммари."
+
+    admin_text = (
+        f"<b>Новая заявка на тариф!</b>\n\n"
+        f"<b>Тариф:</b> {confirmed_tariff}\n"
+        f"<b>Имя:</b> {name}\n"
+        f"<b>Username:</b> {username}\n"
+        f"<b>ID:</b> {user.id}\n\n"
+        f"<b>О клиенте:</b>\n{summary}"
+    )
+
+    try:
+        await message.bot.send_message(os.environ["ADMIN_ID"], admin_text)
+    except Exception as e:
+        logger.error("Ошибка отправки уведомления админу: %s", e)
+
+    await message.answer("Отлично! Наш менеджер свяжется с вами в ближайшее время. Спасибо за обращение!")
+
+
+@router.message(F.voice)
+async def handle_voice(message: Message) -> None:
+    await message.bot.send_chat_action(message.chat.id, ChatAction.TYPING)
+
+    try:
+        file = await message.bot.get_file(message.voice.file_id)
+        buffer = await message.bot.download_file(file.file_path)
+        text = await transcribe.transcribe(buffer.read())
+    except Exception as e:
+        logger.error("Ошибка транскрибации: %s", e)
+        await message.answer("Не удалось распознать голосовое сообщение. Попробуйте написать текстом.")
+        return
+
+    logger.info("Transcribed voice from %s: %s", message.from_user.id, text)
+
+    try:
+        reply, confirmed_tariff = await dialog.chat(message.from_user.id, text)
+    except Exception as e:
+        logger.error("Ошибка при обращении к LLM: %s", e)
+        await message.answer("Произошла ошибка. Попробуйте повторить сообщение чуть позже.")
+        return
+
+    if confirmed_tariff:
+        await _notify_admin(message, confirmed_tariff)
+        return
+
+    await message.answer(reply)
+
+
 @router.message()
 async def handle_message(message: Message) -> None:
     logger.info("Message from %s: %s", message.from_user.id, message.text)
@@ -49,33 +106,7 @@ async def handle_message(message: Message) -> None:
         return
 
     if confirmed_tariff:
-        user = message.from_user
-        name = user.full_name
-        username = f"@{user.username}" if user.username else "без username"
-
-        try:
-            summary = await dialog.summarize(user.id)
-        except Exception as e:
-            logger.error("Ошибка при генерации саммари: %s", e)
-            summary = "Не удалось сгенерировать саммари."
-
-        admin_text = (
-            f"<b>Новая заявка на тариф!</b>\n\n"
-            f"<b>Тариф:</b> {confirmed_tariff}\n"
-            f"<b>Имя:</b> {name}\n"
-            f"<b>Username:</b> {username}\n"
-            f"<b>ID:</b> {user.id}\n\n"
-            f"<b>О клиенте:</b>\n{summary}"
-        )
-
-        try:
-            await message.bot.send_message(os.environ["ADMIN_ID"], admin_text)
-        except Exception as e:
-            logger.error("Ошибка отправки уведомления админу: %s", e)
-
-        await message.answer(
-            "Отлично! Наш менеджер свяжется с вами в ближайшее время. Спасибо за обращение!"
-        )
+        await _notify_admin(message, confirmed_tariff)
         return
 
     await message.answer(reply)

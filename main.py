@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 async def main() -> None:
     load_dotenv()
 
-    required = ["BOT_TOKEN", "OPENROUTER_API_KEY", "GOOGLE_SHEETS_ID", "ADMIN_ID"]
+    required = ["BOT_TOKEN", "OPENROUTER_API_KEY", "GROQ_API_KEY", "GOOGLE_SHEETS_ID", "ADMIN_ID"]
     missing = [k for k in required if not os.environ.get(k)]
     if missing:
         raise RuntimeError(f"Отсутствуют обязательные переменные окружения: {', '.join(missing)}")
