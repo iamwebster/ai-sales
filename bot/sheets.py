@@ -13,7 +13,7 @@ SCOPES = [
 
 _cache: dict = {"data": None, "ts": 0}
 _gspread_client: gspread.Client | None = None
-CACHE_TTL = 300  # 5 минут
+CACHE_TTL = 60  # 1 минута
 
 
 def _get_client() -> gspread.Client:
