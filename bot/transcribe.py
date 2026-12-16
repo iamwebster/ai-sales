@@ -7,7 +7,7 @@ _client: AsyncGroq | None = None
 def _get_client() -> AsyncGroq:
     global _client
     if _client is None:
-        _client = AsyncGroq(api_key=os.environ["GROQ_API_KEY"])
+        _client = AsyncGroq(api_key=os.environ["GROQ_API_KEY"], timeout=30.0, max_retries=1)
     return _client
 
 

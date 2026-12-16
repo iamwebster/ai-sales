@@ -1,19 +1,40 @@
 import os
 import re
 from collections import defaultdict
+from html import escape, unescape
+
 from openai import AsyncOpenAI
 from bot.sheets import get_tariffs
 
 
-def _md_to_html(text: str) -> str:
-    """Конвертирует Markdown-форматирование в HTML на случай если LLM нарушает промпт."""
+ACTION_TAG = re.compile(r"\[\[(?:CONFIRMED:(?P<tariff>[^\]\r\n]*)|TRANSFER)\]\]")
+FORMATTING_TAG = re.compile(r"(</?[bi]>)")
+HTML_ENTITY = re.compile(r"&(?:[a-zA-Z][a-zA-Z0-9]*|#[0-9]+|#[xX][0-9a-fA-F]+);")
+
+
+def _telegram_html(text: str) -> str:
     # **жирный** и __жирный__
     text = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', text)
     text = re.sub(r'__(.+?)__', r'<b>\1</b>', text)
     # *курсив* и _курсив_ (не трогаем уже заменённые теги)
     text = re.sub(r'\*(.+?)\*', r'<i>\1</i>', text)
     text = re.sub(r'(?<![_a-zA-Z])_(.+?)_(?![_a-zA-Z])', r'<i>\1</i>', text)
-    return text
+    parts = []
+    opened = []
+    for part in FORMATTING_TAG.split(text):
+        if part in ("<b>", "<i>"):
+            opened.append(part[1])
+        elif part in ("</b>", "</i>"):
+            if not opened or opened[-1] != part[2]:
+                continue
+            opened.pop()
+        else:
+            part = HTML_ENTITY.sub(lambda match: unescape(match[0]), part)
+            part = escape(part, quote=False)
+        parts.append(part)
+    parts.extend(f"</{tag}>" for tag in reversed(opened))
+    return "".join(parts)
+
 
 _histories: dict[int, list[dict]] = defaultdict(list)
 _client: AsyncOpenAI | None = None
@@ -63,47 +84,58 @@ def _get_client() -> AsyncOpenAI:
         _client = AsyncOpenAI(
             base_url="https://openrouter.ai/api/v1",
             api_key=os.environ["OPENROUTER_API_KEY"],
+            timeout=30.0,
+            max_retries=1,
         )
     return _client
 
 
 async def chat(user_id: int, user_message: str) -> tuple[str, str | None, bool]:
-    history = _histories[user_id]
-    history.append({"role": "user", "content": user_message})
-
-    tariffs = get_tariffs()
-    system = SYSTEM_PROMPT.format(tariffs=tariffs)
+    tariffs = await get_tariffs()
+    system = SYSTEM_PROMPT.format(tariffs=tariffs.description)
+    history = _histories.get(user_id, [])
 
     response = await _get_client().chat.completions.create(
         model="anthropic/claude-sonnet-4.6",
-        messages=[{"role": "system", "content": system}] + history,
+        messages=[
+            {"role": "system", "content": system},
+            *history[-(MAX_HISTORY - 1):],
+            {"role": "user", "content": user_message},
+        ],
     )
 
-    reply = response.choices[0].message.content
-    history.append({"role": "assistant", "content": reply})
-
-    if len(history) > MAX_HISTORY:
-        _histories[user_id] = history[-MAX_HISTORY:]
-
+    reply = (response.choices[0].message.content or "").strip()
+    matches = list(ACTION_TAG.finditer(reply))
     confirmed_tariff = None
     transfer = False
+    if matches:
+        match = matches[0]
+        if len(matches) == 1 and match.end() == len(reply):
+            requested = match.group("tariff")
+            if requested is None:
+                transfer = True
+            else:
+                confirmed_tariff = next(
+                    (name for name in tariffs.names if name.casefold() == requested.strip().casefold()),
+                    None,
+                )
+        if not (confirmed_tariff or transfer):
+            return "Не удалось оформить запрос. Уточните, пожалуйста, какой тариф или помощь вам нужны?", None, False
+        reply = reply[:match.start()].strip() or "Ваш запрос передан менеджеру."
 
-    match = re.search(r"\[\[CONFIRMED:([^\]]+)\]\]", reply)
-    if match:
-        confirmed_tariff = match.group(1).strip()
-        reply = reply[:match.start()].strip()
-
-    match = re.search(r"\[\[TRANSFER\]\]", reply)
-    if match:
-        transfer = True
-        reply = reply[:match.start()].strip()
-
-    reply = _md_to_html(reply)
-    return reply, confirmed_tariff, transfer
+    if not reply:
+        raise ValueError("Модель вернула пустой ответ")
+    return _telegram_html(reply), confirmed_tariff, transfer
 
 
-async def summarize(user_id: int) -> str:
+def remember(user_id: int, user_message: str, reply: str) -> None:
     history = _histories[user_id]
+    history.extend([{"role": "user", "content": user_message}, {"role": "assistant", "content": reply}])
+    del history[:-MAX_HISTORY]
+
+
+async def summarize(user_id: int, user_message: str) -> str:
+    history = _histories.get(user_id, [])
     response = await _get_client().chat.completions.create(
         model="anthropic/claude-sonnet-4.6",
         messages=[
@@ -113,19 +145,23 @@ async def summarize(user_id: int) -> str:
                     "Ты — помощник, который составляет краткое саммари диалога для менеджера по продажам. "
                     "Извлеки только ключевые факты о клиенте: количество локаций, тип заведения, "
                     "объём заказов, бюджет, пожелания по функционалу и любую другую важную информацию. "
+                    "Если клиент оставил контактные данные, укажи их точно. "
                     "Если клиент запрашивал скидку — обязательно укажи это отдельным пунктом. "
                     "Пиши кратко, по пунктам, без вводных фраз. Только факты."
                 ),
             },
-            *history,
-            {"role": "user", "content": "Составь саммари по клиенту на основе нашего диалога."},
+            *history[-(MAX_HISTORY - 1):],
+            {"role": "user", "content": user_message},
         ],
     )
-    return _md_to_html(response.choices[0].message.content)
+    summary = (response.choices[0].message.content or "").strip()
+    if not summary:
+        raise ValueError("Модель вернула пустое саммари")
+    return _telegram_html(summary)
 
 
 def reset(user_id: int) -> None:
-    _histories[user_id] = []
+    _histories.pop(user_id, None)
 
 
 def inject_assistant_message(user_id: int, content: str) -> None:
