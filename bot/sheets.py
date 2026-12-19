@@ -5,7 +5,9 @@ import time
 from dataclasses import dataclass
 
 import gspread
+from google.auth.exceptions import TransportError
 from google.oauth2.service_account import Credentials
+from requests.exceptions import ConnectionError, Timeout
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +27,7 @@ _cache: TariffCatalog | None = None
 _refresh_at = 0.0
 _refresh_lock = asyncio.Lock()
 _gspread_client: gspread.Client | None = None
+_spreadsheet: gspread.Spreadsheet | None = None
 CACHE_TTL = 60  # 1 минута
 RETRY_DELAY = 5
 NAME_HEADERS = ("тариф", "название тарифа", "название", "tariff", "plan", "name")
@@ -40,7 +43,11 @@ def _get_client() -> gspread.Client:
 
 
 def _read_tariffs() -> TariffCatalog:
-    sheet = _get_client().open_by_key(os.environ["GOOGLE_SHEETS_ID"]).sheet1
+    global _spreadsheet
+    spreadsheet_id = os.environ["GOOGLE_SHEETS_ID"]
+    if _spreadsheet is None or _spreadsheet.id != spreadsheet_id:
+        _spreadsheet = _get_client().open_by_key(spreadsheet_id)
+    sheet = _spreadsheet.sheet1
     rows = sheet.get_all_records(numericise_ignore=["all"])
     if not rows:
         return TariffCatalog("В каталоге сейчас нет доступных тарифов.", ())
@@ -72,13 +79,23 @@ async def get_tariffs() -> TariffCatalog:
                 raise RuntimeError("Каталог тарифов временно недоступен")
             return _cache
 
-        try:
-            _cache = await asyncio.to_thread(_read_tariffs)
-        except Exception as error:
-            logger.warning("Ошибка чтения тарифов из Google Sheets: %s", type(error).__name__)
-            _refresh_at = time.monotonic() + RETRY_DELAY
-            if _cache is None:
-                raise
-        else:
-            _refresh_at = time.monotonic() + CACHE_TTL
-        return _cache
+        for attempt in range(2):
+            try:
+                _cache = await asyncio.to_thread(_read_tariffs)
+            except Exception as error:
+                status = error.code if isinstance(error, gspread.exceptions.APIError) else None
+                transient = isinstance(error, (ConnectionError, Timeout, TransportError)) or (
+                    isinstance(status, int) and (status in {408, 429} or 500 <= status < 600)
+                )
+                retry = _cache is None and attempt == 0 and transient
+                logger.warning("Ошибка чтения Google Sheets: type=%s status=%s retry=%s",
+                               type(error).__name__, status, retry)
+                if retry:
+                    await asyncio.sleep(0.5)
+                    continue
+                _refresh_at = time.monotonic() + RETRY_DELAY
+                if _cache is None:
+                    raise
+            else:
+                _refresh_at = time.monotonic() + CACHE_TTL
+            return _cache

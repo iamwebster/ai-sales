@@ -11,6 +11,8 @@ from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 from aiogram.methods import GetFile, SendMessage
 from aiogram.types import Update
 
+from requests.exceptions import Timeout
+
 import main
 from bot import dialog, handlers, sheets
 
@@ -68,6 +70,20 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CatalogTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cold_catalog_retries_a_transient_failure(self):
+        catalog = sheets.TariffCatalog("Тариф Старт", ("Старт",))
+        with (
+            patch.object(sheets, "_cache", None),
+            patch.object(sheets, "_refresh_at", 0),
+            patch.object(sheets, "_refresh_lock", asyncio.Lock()),
+            patch.object(sheets, "_read_tariffs", side_effect=[Timeout(), catalog]) as read,
+            patch.object(sheets.asyncio, "sleep", new_callable=AsyncMock),
+            self.assertLogs(sheets.logger, level="WARNING") as logs,
+        ):
+            self.assertIs(await sheets.get_tariffs(), catalog)
+        self.assertEqual(read.call_count, 2)
+        self.assertIn("retry=True", logs.output[0])
+
     async def test_refresh_runs_off_loop_and_preserves_zero_and_stale_catalog(self):
         loop_thread = threading.get_ident()
         threads = []
@@ -77,11 +93,14 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
             return [{"Цена": 0, "Тариф": "Старт", "Включено": False, "Пусто": ""}]
 
         worksheet = SimpleNamespace(get_all_records=get_records)
-        client = SimpleNamespace(open_by_key=lambda _: SimpleNamespace(sheet1=worksheet))
+        client = SimpleNamespace(open_by_key=Mock(return_value=SimpleNamespace(
+            id="test", sheet1=worksheet,
+        )))
         clock = SimpleNamespace(monotonic=lambda: 100.0)
         with (
             patch.dict(os.environ, GOOGLE_SHEETS_ID="test"),
             patch.object(sheets, "_get_client", return_value=client),
+            patch.object(sheets, "_spreadsheet", None),
             patch.object(sheets, "_cache", None),
             patch.object(sheets, "_refresh_at", 0),
             patch.object(sheets, "_refresh_lock", asyncio.Lock()),
@@ -100,6 +119,7 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(await sheets.get_tariffs(), first)
             self.assertIs(await sheets.get_tariffs(), first)
             worksheet.get_all_records.assert_called_once()
+            client.open_by_key.assert_called_once_with("test")
 
     async def test_concurrent_call_uses_previous_catalog_during_refresh(self):
         started = asyncio.Event()
