@@ -28,7 +28,7 @@ _refresh_at = 0.0
 _refresh_lock = asyncio.Lock()
 _gspread_client: gspread.Client | None = None
 _spreadsheet: gspread.Spreadsheet | None = None
-CACHE_TTL = 60  # 1 минута
+CACHE_TTL = 60 * 60  # 1 час
 RETRY_DELAY = 5
 NAME_HEADERS = ("тариф", "название тарифа", "название", "tariff", "plan", "name")
 
@@ -68,13 +68,13 @@ def _read_tariffs() -> TariffCatalog:
     return TariffCatalog(description, tuple(names))
 
 
-async def get_tariffs() -> TariffCatalog:
+async def get_tariffs(*, force_refresh: bool = False) -> TariffCatalog:
     global _cache, _refresh_at
-    if _cache is not None and _refresh_lock.locked():
+    if not force_refresh and _cache is not None and _refresh_lock.locked():
         return _cache
 
     async with _refresh_lock:
-        if time.monotonic() < _refresh_at:
+        if not force_refresh and time.monotonic() < _refresh_at:
             if _cache is None:
                 raise RuntimeError("Каталог тарифов временно недоступен")
             return _cache
@@ -94,7 +94,7 @@ async def get_tariffs() -> TariffCatalog:
                     await asyncio.sleep(0.5)
                     continue
                 _refresh_at = time.monotonic() + RETRY_DELAY
-                if _cache is None:
+                if _cache is None or force_refresh:
                     raise
             else:
                 _refresh_at = time.monotonic() + CACHE_TTL

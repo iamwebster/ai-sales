@@ -13,7 +13,7 @@ from aiogram.exceptions import TelegramAPIError, TelegramNetworkError, TelegramR
 from aiogram.filters import CommandStart, Command
 from aiogram.types import KeyboardButton, Message, ReplyKeyboardMarkup, ReplyKeyboardRemove
 from openai import APIError
-from bot import dialog, transcribe
+from bot import dialog, sheets, transcribe
 from bot.storage import Conversation, Delivery, PendingDelivery, Store
 
 logger = logging.getLogger(__name__)
@@ -82,6 +82,19 @@ async def reset(message: Message) -> None:
     await message.answer(
         "Диалог и черновик сброшены. Расскажите, чем вам помочь.", reply_markup=ReplyKeyboardRemove(),
     )
+
+
+@router.message(F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}), Command("refresh_prices"))
+async def refresh_prices(message: Message) -> None:
+    if message.chat.id != int(os.environ["GROUP_ID"]):
+        return
+
+    try:
+        await sheets.get_tariffs(force_refresh=True)
+    except Exception:
+        await message.reply("Не удалось обновить прайс из Google Sheets. Попробуйте ещё раз позже.")
+    else:
+        await message.reply("Прайс обновлён из Google Sheets.")
 
 
 async def _notify_admin(message: Message, delivery: Delivery) -> str:

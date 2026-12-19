@@ -176,13 +176,37 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(first.names, ("Старт",))
             self.assertEqual(first.description, "Цена: 0 | Тариф: Старт | Включено: False")
 
-            clock.monotonic = lambda: 161.0
+            clock.monotonic = lambda: 3699.0
+            self.assertIs(await sheets.get_tariffs(), first)
+            self.assertEqual(len(threads), 1)
+
+            clock.monotonic = lambda: 3700.0
             worksheet.get_all_records = Mock(side_effect=OSError("Google Sheets недоступен"))
             with self.assertLogs(sheets.logger, level="WARNING"):
                 self.assertIs(await sheets.get_tariffs(), first)
             self.assertIs(await sheets.get_tariffs(), first)
             worksheet.get_all_records.assert_called_once()
             client.open_by_key.assert_called_once_with("test")
+
+    async def test_forced_refresh_replaces_fresh_catalog_and_reports_failures(self):
+        previous = sheets.TariffCatalog("Тариф: Старт", ("Старт",))
+        current = sheets.TariffCatalog("Тариф: Бизнес", ("Бизнес",))
+        clock = SimpleNamespace(monotonic=lambda: 100.0)
+        with (
+            patch.object(sheets, "_cache", previous),
+            patch.object(sheets, "_refresh_at", 200),
+            patch.object(sheets, "_refresh_lock", asyncio.Lock()),
+            patch.object(sheets, "time", clock),
+            patch.object(sheets, "_read_tariffs", side_effect=[current, Timeout()]) as read,
+        ):
+            self.assertIs(await sheets.get_tariffs(force_refresh=True), current)
+            self.assertEqual(sheets._refresh_at, 3700)
+            self.assertIs(await sheets.get_tariffs(), current)
+
+            with self.assertLogs(sheets.logger, level="WARNING"), self.assertRaises(Timeout):
+                await sheets.get_tariffs(force_refresh=True)
+            self.assertIs(await sheets.get_tariffs(), current)
+        self.assertEqual(read.call_count, 2)
 
     async def test_concurrent_call_uses_previous_catalog_during_refresh(self):
         started = asyncio.Event()
@@ -505,6 +529,33 @@ assert store.recent(7, None, None)[0].status == "sent"
         self.assertEqual(Store().recent(7, None, None)[0].details, {"guests": "70", "phone": "+79991234567"})
 
 class RoutingTests(StorageTestCase):
+    async def test_refresh_prices_only_updates_from_the_leads_group(self):
+        def group_command(chat_id, text="/refresh_prices"):
+            return Update.model_validate({
+                "update_id": 1,
+                "message": {
+                    "message_id": 1, "date": 0,
+                    "chat": {"id": chat_id, "type": "supergroup"},
+                    "text": text,
+                },
+            }).message
+
+        bot = SimpleNamespace(me=AsyncMock(return_value=SimpleNamespace(username="SalesTestBot")))
+        with (
+            patch.object(sheets, "get_tariffs", side_effect=[Mock(), Timeout()]) as refresh,
+            patch("aiogram.types.Message.reply", new_callable=AsyncMock) as reply,
+        ):
+            await handlers.router.message.trigger(group_command(-456), bot=bot)
+            refresh.assert_not_awaited()
+            reply.assert_not_awaited()
+
+            await handlers.router.message.trigger(group_command(-123, "/refresh_prices@SalesTestBot"), bot=bot)
+            refresh.assert_awaited_once_with(force_refresh=True)
+            reply.assert_awaited_once_with("Прайс обновлён из Google Sheets.")
+
+            await handlers.router.message.trigger(group_command(-123), bot=bot)
+            reply.assert_awaited_with("Не удалось обновить прайс из Google Sheets. Попробуйте ещё раз позже.")
+
     async def test_typing_does_not_delay_replies(self):
         typing_started = asyncio.Event()
         typing_finished = asyncio.Event()
