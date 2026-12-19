@@ -11,7 +11,6 @@ from dataclasses import asdict, dataclass, field
 @dataclass
 class PendingDelivery:
     details: dict[str, str]
-    lead_id: int | None = None
     draft_id: str | None = None
     retry_id: int | None = None
 
@@ -22,9 +21,16 @@ class Conversation:
     draft_id: str | None = None
     details: dict[str, str] = field(default_factory=dict)
     pending_delivery: PendingDelivery | None = None
+    option_question: str = ""
+    option_service: str = ""
+    services: dict[str, str] = field(default_factory=dict)
+    handoff_offered: bool = False
+    submitted_id: int | None = None
 
-    def start_draft(self) -> None:
+    def start_draft(self, *, preserve_history: bool = False) -> None:
+        history = self.history.copy() if preserve_history else []
         self.clear_draft()
+        self.history = history
         self.draft_id = uuid.uuid4().hex
 
     def clear_draft(self) -> None:
@@ -32,6 +38,10 @@ class Conversation:
         self.details.clear()
         self.history.clear()
         self.pending_delivery = None
+        self.option_question = ""
+        self.option_service = ""
+        self.services.clear()
+        self.handoff_offered = False
 
 
 @dataclass
@@ -98,8 +108,19 @@ class Store:
             if row is None:
                 return Conversation()
             data = json.loads(row["state"])
+            cutoff = data.pop("delivery_cutoff", 0)
             if pending := data.get("pending_delivery"):
-                data["pending_delivery"] = PendingDelivery(**pending)
+                if pending.pop("lead_id", None) is not None:
+                    data["pending_delivery"] = None
+                else:
+                    data["pending_delivery"] = PendingDelivery(**pending)
+            if "submitted_id" not in data and not (data.get("draft_id") or data.get("pending_delivery")):
+                last_sent = db.execute(
+                    "SELECT MAX(id) FROM deliveries WHERE user_id = ? AND id > ? "
+                    "AND status = 'sent' AND lead_id IS NULL", (user_id, cutoff),
+                ).fetchone()[0]
+                if last_sent is not None:
+                    data.update(submitted_id=last_sent, history=[])
             return Conversation(**data)
 
     @staticmethod
@@ -118,10 +139,21 @@ class Store:
     def _delivery(row: sqlite3.Row) -> Delivery:
         return Delivery(row["id"], row["lead_id"], row["draft_id"], json.loads(row["details"]), row["status"])
 
-    def recent(self, user_id: int, reference: int | None, draft_id: str | None) -> list[Delivery]:
+    def draft_delivery(self, user_id: int, draft_id: str | None) -> Delivery | None:
+        if draft_id is None:
+            return None
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT * FROM deliveries WHERE user_id = ? AND draft_id = ?", (user_id, draft_id),
+            ).fetchone()
+            return self._delivery(row) if row else None
+
+    def recent(
+        self, user_id: int, reference: int | None, draft_id: str | None, *, after_id: int = 0,
+    ) -> list[Delivery]:
         with self.connect() as db:
             rows = db.execute(
-                """SELECT * FROM deliveries WHERE user_id = ? AND (
+                """SELECT * FROM deliveries WHERE user_id = ? AND id > ? AND (
                        id = ? OR draft_id = ? OR id IN (
                            SELECT id FROM deliveries WHERE user_id = ? ORDER BY id DESC LIMIT 10
                        ) OR id IN (
@@ -129,7 +161,7 @@ class Store:
                            ORDER BY id DESC LIMIT 10
                        )
                    ) ORDER BY id DESC""",
-                (user_id, reference, draft_id, user_id, user_id),
+                (user_id, after_id, reference, draft_id, user_id, user_id),
             ).fetchall()
             return [self._delivery(row) for row in rows]
 

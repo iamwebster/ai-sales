@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import httpx
 from aiogram import Bot, Dispatcher
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
-from aiogram.methods import GetFile, SendChatAction, SendMessage
+from aiogram.methods import AnswerCallbackQuery, GetFile, SendChatAction, SendMessage
 from aiogram.types import Update
 from openai import AsyncOpenAI
 from requests.exceptions import Timeout
@@ -65,7 +65,7 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(dialog, "_get_client", return_value=client),
                 patch.object(dialog, "get_tariffs", return_value=sheets.TariffCatalog("", ())),
             ):
-                decision, _ = await dialog.chat(Conversation(), "Здравствуйте, 25", [])
+                decision, _ = await dialog.chat(Conversation(), "Здравствуйте, 25")
 
         self.assertEqual(decision.reply, "Поняла, 25 человек.")
         self.assertEqual(len(requests), 3)
@@ -81,10 +81,10 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
             patch.object(dialog, "get_tariffs", return_value=catalog),
             patch.object(dialog, "_get_client", return_value=model_client(create)),
         ):
-            decision, tariff = await dialog.chat(Conversation(), "Выбираю тариф", [])
+            decision, tariff = await dialog.chat(Conversation(), "Выбираю тариф")
             self.assertEqual(decision.action, "submit")
             self.assertEqual(tariff, "R&D <Plus>")
-            _, unknown = await dialog.chat(Conversation(), "Другой", [])
+            _, unknown = await dialog.chat(Conversation(), "Другой")
             self.assertIsNone(unknown)
 
     async def test_failed_model_call_preserves_context_and_requests_are_bounded(self):
@@ -101,13 +101,18 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
             patch.object(dialog, "_get_client", return_value=model_client(create)),
         ):
             with self.assertRaises(RuntimeError):
-                await dialog.chat(state, "Вопрос", [])
+                await dialog.chat(state, "Вопрос")
 
         self.assertEqual(len(state.history), 40)
         self.assertEqual(state.history, before)
         messages = create.await_args.kwargs["messages"]
         schema = create.await_args.kwargs["response_format"]["json_schema"]["schema"]
         self.assertIn("reply", schema["required"])
+        self.assertNotIn("maxLength", schema["properties"]["reply"])
+        quote = schema["properties"]["quote"]["anyOf"][0]
+        self.assertNotIn("maxItems", quote)
+        amount = schema["$defs"]["QuoteLine"]["properties"]["amount"]["anyOf"]
+        self.assertEqual(amount, [{"type": "number"}, {"type": "string"}, {"type": "null"}])
         self.assertEqual(len(messages), dialog.MAX_HISTORY + 1)
         shared, private = messages[0]["content"]
         self.assertEqual(shared["cache_control"], {"type": "ephemeral"})
@@ -121,6 +126,15 @@ class DialogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             dialog.telegram_html("**R&D** <i>5 < 10 &amp; &notable <unknown>"),
             "<b>R&amp;D</b> <i>5 &lt; 10 &amp; &amp;notable &lt;unknown&gt;</i>",
+        )
+
+    def test_telegram_html_removes_the_lead_in_from_a_direct_question(self):
+        self.assertEqual(
+            dialog.telegram_html(
+                "Поняла, 45 человек корпоратив. Главное, что влияет на выбор - "
+                "будут ли танцы или только ведущий с фоновой музыкой?"
+            ),
+            "Поняла, 45 человек. Скажите, будут ли танцы или только ведущий с фоновой музыкой?",
         )
 
 
@@ -288,7 +302,7 @@ class DeliveryTests(StorageTestCase):
         self.assertNotIn("+79990000000", notice)
         self.assertIn("самовывозом", notice)
         self.assertEqual(self.answer.await_args.args[0], "Заявка №1 передана менеджеру.")
-        self.assertTrue(self.answer.await_args.kwargs["reply_markup"].remove_keyboard)
+        self.assertEqual(self.answer.await_args.kwargs["reply_markup"].inline_keyboard[0][0].text, "Новая заявка")
         self.assertIsNone(Store().load(7).pending_delivery)
 
     async def test_only_own_telegram_contact_completes_pending_delivery(self):
@@ -301,18 +315,469 @@ class DeliveryTests(StorageTestCase):
         self.send.assert_awaited_once()
         self.assertIn("<b>Телефон:</b> +79991234567", self.send.await_args.args[1])
 
-    async def test_retry_of_legacy_delivery_waits_for_phone_and_keeps_reference(self):
+    async def test_equipment_revision_keeps_open_option_and_yes_sends_current_quote(self):
+        tariff = "Корпоратив с танцами"
+        display_name = "Комплект для квиза и танцев"
+        option_question = "Нужен ли специалист по звуку за 7 000 ₽?"
+        duration_reply = "Да, аренда комплекта действует до 6 часов."
+        base = {"name": f"{display_name} до 6 часов", "amount": 16000}
+        microphone = {"name": "Дополнительный микрофон, 1 шт.", "amount": 1500}
+        engineer = {"name": "Специалист по звуку", "amount": 7000}
+        self.create.side_effect = [
+            model_response(
+                action="consult", scope="current", details={"event": "Корпоратив", "guests": "45"},
+                reply="Будет ведущий, танцы или фоновая музыка?",
+            ),
+            model_response(
+                action="consult", tariff=tariff, tariff_display_name=display_name,
+                details={"equipment": "Квиз с ведущим и танцы, 5 часов"},
+                quote=[base],
+                option_question=option_question,
+            ),
+            model_response(
+                action="consult", scope="current", details={"date": "Суббота"},
+                reply=duration_reply,
+            ),
+            model_response(
+                action="consult", scope="current", offer_handoff=True,
+                details={"equipment": "Квиз с ведущим и танцы, 5 часов, 3 микрофона"},
+                quote=[base, microphone],
+            ),
+            model_response(
+                action="consult", scope="current", option_question="", offer_handoff=True,
+                details={"equipment": "Квиз с ведущим и танцы, 5 часов, 3 микрофона, со специалистом"},
+                quote=[base, microphone, engineer],
+            ),
+        ]
+        with patch.object(dialog, "get_tariffs", return_value=sheets.TariffCatalog(
+            f"Тариф: {tariff}", (tariff,),
+        )):
+            await self.respond(1, "Здравствуйте! У нас корпоратив на 45 человек.")
+            await self.respond(2, "Будем в зале пять часов. Сначала квиз с ведущим, потом танцы.")
+            self.assertTrue(self.answer.await_args.args[0].endswith(option_question))
+
+            await self.respond(3, "Мероприятие в субботу. Аренда точно до 6 часов?")
+            self.assertEqual(self.answer.await_args.args[0], f"{duration_reply}\n\n{option_question}")
+            self.assertEqual(Store().load(7).option_question, option_question)
+
+            await self.respond(4, "Нам надо 3 микрофона")
+            self.assertIn("17 500 ₽", self.answer.await_args.args[0])
+            self.assertTrue(self.answer.await_args.args[0].endswith(option_question))
+            self.assertNotIn(handlers.OFFER_HANDOFF, self.answer.await_args.args[0])
+
+            await self.respond(5, "Да")
+            quote = (
+                f"{display_name} до 6 часов - 16 000 ₽\n"
+                "Дополнительный микрофон, 1 шт. - 1 500 ₽\n"
+                "Специалист по звуку - 7 000 ₽\n"
+                "Итого - 24 500 ₽"
+            )
+            self.assertEqual(self.answer.await_args.args[0], f"{quote}\n\n{handlers.OFFER_HANDOFF}")
+
+            await self.respond(6, "Да")
+            self.assertEqual(self.answer.await_args.args[0], handlers.ASK_PHONE)
+            self.assertEqual(self.create.await_count, 5)
+            self.send.assert_not_awaited()
+
+            await self.respond(7, "+79991234567")
+
+        self.send.assert_awaited_once()
+        notice = self.send.await_args.args[1]
+        self.assertIn(f"{display_name} ({tariff})", notice)
+        self.assertIn("3 микрофона, со специалистом", notice)
+        self.assertIn(f"<b>Расчёт стоимости</b>\n{quote}", notice)
+        self.assertEqual(Store().recent(7, None, None)[0].details["quote"], quote)
+        self.assertEqual(self.answer.await_args.args[0], "Заявка №1 передана менеджеру.")
+
+    async def test_handoff_keeps_open_ended_prices_and_unknown_costs(self):
+        self.create.return_value = model_response(
+            action="consult", scope="current", tariff="Бизнес", offer_handoff=True,
+            quote=[
+                {"name": "Комплект <Бизнес>", "amount": "6000.50", "minimum": True},
+                {"name": "Доставка за город", "amount": None},
+            ],
+        )
+        await self.respond(1, "Подойдёт комплект Бизнес с доставкой?")
+        quote = (
+            "Комплект &lt;Бизнес&gt; - от 6 000,50 ₽\n"
+            "Доставка за город - стоимость уточнит менеджер\n"
+            "Сумма известных позиций - от 6 000,50 ₽"
+        )
+        self.assertIn(quote, self.answer.await_args.args[0])
+        await self.respond(2, "Да")
+        await self.respond(3, "+79991234567")
+        self.assertIn(quote, self.send.await_args.args[1])
+
+    async def test_ready_quote_offers_handoff_and_then_waits_for_new_request(self):
+        quote = "Комплект «Бизнес» стоит 6 000 ₽ за аренду до 6 часов."
+        self.create.return_value = model_response(
+            action="consult", scope="current", tariff="Бизнес", reply=quote, offer_handoff=True,
+        )
+        await self.respond(1, "Сколько стоит комплект «Бизнес» для презентации на 25 гостей?")
+        self.assertEqual(self.answer.await_args.args[0], f"{quote}\n\n{handlers.OFFER_HANDOFF}")
+        await self.respond(2, "Да")
+        self.assertEqual(self.answer.await_args.args[0], handlers.ASK_PHONE)
+        await self.respond(3, "+79991234567")
+        self.send.assert_awaited_once()
+        await self.respond(4, "В заявке №1 доставка указана отдельно?")
+        self.assertIn("Заявка №1 уже передана менеджеру.", self.answer.await_args.args[0])
+        self.create.assert_awaited_once()
+
+    async def test_quote_without_a_question_is_revised_before_sending(self):
+        tariff = "Корпоратив с танцами"
+        question = "Нужен звукорежиссёр для микрофонов и музыки за 7 000 ₽?"
+        quote = f"Подойдёт «{tariff}»: два микрофона и сабвуфер, 16 000 ₽ до 6 часов."
+        prior_question = "Поняла, 45 человек. Будут ли танцы?"
+        Store().save(7, Conversation(history=[
+            {"role": "user", "content": "У нас корпоратив на 45 человек."},
+            {"role": "assistant", "content": prior_question},
+        ]))
+        self.create.side_effect = [
+            model_response(
+                action="consult",
+                reply=f"{quote}\n\nПри необходимости можно добавить звукорежиссёра за 7 000 ₽.",
+            ),
+            model_response(
+                action="consult", scope="current", tariff=tariff, reply=quote, option_question=question,
+                details={"event": "Корпоратив", "guests": "45", "equipment": "Квиз и танцы, 5 часов"},
+            ),
+        ]
+        with patch.object(dialog, "get_tariffs", return_value=sheets.TariffCatalog(tariff, (tariff,))):
+            await self.respond(1, "Будем в зале пять часов. Сначала квиз с ведущим, потом танцы.")
+
+        self.assertEqual(self.create.await_count, 2)
+        self.answer.assert_awaited_once_with(f"{quote}\n\n{question}")
+        state = Store().load(7)
+        self.assertEqual(state.details["tariff"], tariff)
+        self.assertEqual(state.option_question, question)
+        self.assertEqual(state.history[1]["content"], prior_question)
+        self.send.assert_not_awaited()
+
+    async def test_quote_gets_a_follow_up_when_both_model_responses_omit_it(self):
+        Store().save(7, Conversation(history=[
+            {"role": "user", "content": "Корпоратив на 45 человек, в зале, на пять часов."},
+            {"role": "assistant", "content": "Нужна доставка с подключением и вывозом за 4 500 ₽?"},
+        ]))
+        quote = "Комплект, два дополнительных микрофона и доставка - 23 500 ₽ до 6 часов."
+        self.create.return_value = model_response(action="consult", reply=quote)
+
+        await self.respond(1, "Да")
+
+        self.assertEqual(self.create.await_count, 2)
+        self.answer.assert_awaited_once_with(f"{quote}\n\nПодходит такой комплект?")
+        messages = self.create.await_args.kwargs["messages"]
+        self.assertIn("Корпоратив на 45 человек", messages[-3]["content"])
+        self.assertIn("Нужна доставка", messages[-2]["content"])
+        self.assertIsNotNone(Store().load(7).draft_id)
+        self.send.assert_not_awaited()
+
+    async def test_returning_customer_can_consult_and_open_a_new_request(self):
+        store = Store()
+        state = Conversation(history=[{"role": "assistant", "content": handlers.WELCOME_MESSAGE}])
+        old_lead = store.prepare(7, 90, state, {"event": "Свадьба", "phone": "+79990000000"})
+        store.finish(7, old_lead, "sent", state)
+        opening = (
+            "Поняла, 45 человек, корпоратив. Уже достаточно для первого подбора - "
+            "главное, что мне нужно знать: будут ли танцы или только ведущий с фоновой музыкой?"
+        )
+        quote = (
+            "Для квиза и танцев на 45 человек в зале подойдёт комплект с сабвуфером: "
+            "2 колонки, 1 сабвуфер, 2 микрофона и пульт. Стоимость - 16 000 ₽."
+        )
+        self.create.side_effect = [
+            model_response(action="consult", reply=opening),
+            model_response(action="consult", reply=quote),
+            model_response(action="consult", reply=quote),
+            model_response(
+                action="consult", scope="current", tariff="Бизнес", offer_handoff=True,
+                reply="Зафиксировала комплект за 16 000 ₽.",
+                details={"event": "Корпоратив", "guests": "45", "equipment": "Квиз и танцы, 5 часов"},
+            ),
+        ]
+
+        await self.respond(1, "У нас корпоратив на 45 человек. Что вам нужно узнать?")
+        self.assertEqual(
+            self.answer.await_args.args[0],
+            "Поняла, 45 человек. Скажите, будут ли танцы или только ведущий с фоновой музыкой?",
+        )
+        await self.respond(2, "Будем в зале, часов пять. Сначала квиз с ведущим, а потом танцы.")
+        self.assertEqual(self.answer.await_args.args[0], f"{quote}\n\nПодходит такой комплект?")
+        self.assertIsNotNone(store.load(7).draft_id)
+
+        await self.respond(3, "Да, подходит")
+        self.assertTrue(self.answer.await_args.args[0].endswith(handlers.OFFER_HANDOFF))
+        await self.respond(4, "Да")
+        self.assertEqual(self.answer.await_args.args[0], handlers.ASK_PHONE)
+        self.send.assert_not_awaited()
+        await self.respond(5, "+79991234567")
+        self.send.assert_awaited_once()
+        new_lead, original = store.recent(7, None, None)
+        self.assertEqual((new_lead.details["event"], original.details["event"]), ("Корпоратив", "Свадьба"))
+
+    async def test_active_draft_keeps_a_follow_up_even_with_older_requests(self):
+        store = Store()
+        state = Conversation()
+        old_lead = store.prepare(7, 90, state, {"event": "Свадьба", "phone": "+79990000000"})
+        store.finish(7, old_lead, "sent", state)
+        state.start_draft()
+        state.history = [{"role": "assistant", "content": "Сколько микрофонов вам нужно?"}]
+        store.save(7, state)
+
+        quote = "Комплект - 16 000 ₽. Дополнительный микрофон - 1 500 ₽. Итого - 17 500 ₽."
+        self.create.return_value = model_response(
+            action="consult", reply=quote, details={"equipment": "3 микрофона"},
+        )
+        await self.respond(1, "Нужно три микрофона")
+        self.assertEqual(self.create.await_count, 2)
+        self.answer.assert_awaited_once_with(f"{quote}\n\nПодходит такой комплект?")
+        self.assertEqual(store.load(7).details["equipment"], "3 микрофона")
+
+        acknowledgement = "Поняла, мероприятие в субботу."
+        self.create.return_value = model_response(action="consult", reply=acknowledgement)
+        await self.respond(2, "Мероприятие в субботу")
+        self.assertEqual(self.create.await_count, 4)
+        self.assertEqual(
+            self.answer.await_args.args[0], f"{acknowledgement}\n\nЧто ещё нужно учесть в заказе?",
+        )
+
+        self.assertNotIn("Свадьба", self.create.await_args.kwargs["messages"][0]["content"][1]["text"])
+        self.send.assert_not_awaited()
+
+    async def test_guest_count_acknowledgement_and_next_question_share_one_paragraph(self):
+        self.create.return_value = model_response(
+            action="consult", scope="current", reply="Поняла, 45 человек.",
+            next_question="Скажите, будут ли танцы или только ведущий с фоновой музыкой?",
+            details={"event": "Корпоратив", "guests": "45"},
+        )
+
+        await self.respond(1, "У нас корпоратив на 45 человек.")
+
+        self.answer.assert_awaited_once_with(
+            "Поняла, 45 человек. Скажите, будут ли танцы или только ведущий с фоновой музыкой?",
+        )
+
+    async def test_delivery_answer_closes_rephrased_question_and_keeps_quote(self):
+        question = "Доставку, подключение и вывоз по городу можно добавить за 4 500 ₽. Нужна доставка?"
+        for user_id, text, choice, total in [
+            (7, "доставка нужна", "да", "22 000"),
+            (8, "доставка не нужна", "нет", "17 500"),
+            (9, "Без доставки", "нет", "17 500"),
+        ]:
+            with self.subTest(text=text):
+                self.create.side_effect = [
+                    model_response(action="consult", scope="current", tariff="Бизнес",
+                                   reply="Итого 17 500 ₽.", option_question=question),
+                    model_response(action="consult", reply=f"Итого {total} ₽.",
+                                   option_question="Добавить доставку?", offer_handoff=True),
+                ]
+                await self.respond(1, "Три микрофона, без звукорежиссёра", user_id)
+                await self.respond(2, text, user_id)
+                self.assertEqual(self.answer.await_args.args[0], f"Итого {total} ₽.\n\n{handlers.OFFER_HANDOFF}")
+                saved = Store().load(user_id)
+                self.assertEqual(saved.services, {"доставка": choice})
+                self.assertFalse(saved.option_question)
+                self.assertFalse(saved.option_service)
+
+    async def test_catalog_options_survive_followups_change_and_submission(self):
+        rows = [
+            {"Категория": category, "Позиция": name, "Цена, ₽": price}
+            for category, name, price in [
+                ("Комплект", "Бизнес", "16000"),
+                ("Доплата", "Дополнительный беспроводной микрофон", "1500"),
+                ("Доплата", "Микрофон на стойке", "1000"),
+                ("Доплата", "Доставка, подключение и вывоз по городу", "4500"),
+                ("Доплата", "Доставка за город", ""),
+                ("Доплата", "Звукорежиссёр", "7000"),
+                ("Доплата", "Дополнительный час звукорежиссёра", "1000"),
+                ("Доплата", "Аренда аппаратуры дольше 6 часов", ""),
+            ]
+        ]
+        sheet = SimpleNamespace(id="test", sheet1=SimpleNamespace(get_all_records=Mock(return_value=rows)))
+        with patch.dict(os.environ, GOOGLE_SHEETS_ID="test"), patch.object(sheets, "_spreadsheet", sheet):
+            catalog = sheets._read_tariffs()
+        self.assertEqual(catalog.names, ("Бизнес",))
+        self.assertEqual(set(catalog.services), {
+            "дополнительный микрофон", "микрофон на стойке", "звукорежиссёр", "доставка",
+        })
+        self.create.side_effect = [
+            model_response(action="consult", scope="current", tariff="Бизнес", reply="Итого 17 500 ₽.",
+                           offer_handoff=True, service_answers=[
+                               {"service": "дополнительный микрофон", "choice": "да"},
+                               {"service": "звукорежиссёр", "choice": "нет"},
+                           ]),
+            model_response(action="submit", scope="current"),
+            model_response(action="consult", reply="Итого 17 500 ₽.", offer_handoff=True),
+            model_response(action="consult", reply="Уточню стоимость.", next_question="Какой адрес доставки?"),
+            model_response(action="consult", reply="Итого 22 000 ₽.\n\nНужен звукорежиссёр?", offer_handoff=True),
+        ]
+        with patch.object(dialog, "get_tariffs", return_value=catalog):
+            await self.respond(1, "Корпоратив, нужен дополнительный микрофон, без звукорежиссёра")
+            self.assertIn("Микрофон на стойке", self.answer.await_args.args[0])
+            await self.respond(2, "Нет")
+            self.assertEqual(Store().load(7).option_service, "доставка")
+            await self.respond(3, "не нужна")
+            self.assertTrue(self.answer.await_args.args[0].endswith(handlers.OFFER_HANDOFF))
+            await self.respond(4, "всё-таки нужна доставка")
+            self.assertTrue(self.answer.await_args.args[0].endswith("Какой адрес доставки?"))
+            await self.respond(5, "В городе, Ленина 5")
+            self.assertEqual(self.answer.await_args.args[0], f"Итого 22 000 ₽.\n\n{handlers.OFFER_HANDOFF}")
+            await self.respond(6, "Да")
+            self.assertEqual(self.answer.await_args.args[0], handlers.ASK_PHONE)
+            await self.respond(7, "+79991234567")
+        self.send.assert_awaited_once()
+        self.assertIn("доставка - да", self.send.await_args.args[1])
+        self.assertIn("звукорежиссёр - нет", self.send.await_args.args[1])
+        self.assertEqual(Store().load(7).services, {})
+
+    async def test_named_choice_survives_history_limit_and_does_not_authorize_submission(self):
+        state = Conversation()
+        state.start_draft()
+        state.details = {"tariff": "Бизнес", "phone": "+79991234567"}
+        Store().save(7, state)
+        self.create.side_effect = [
+            model_response(action="consult", reply="Итого 17 500 ₽.", next_question="Добавить доставку?"),
+            model_response(action="submit", scope="current"),
+            model_response(action="consult", reply="Итого 22 000 ₽.", next_question="Привезти аппаратуру?",
+                           offer_handoff=True),
+        ]
+        await self.respond(1, "А сколько будет стоить?")
+        await self.respond(2, "Да")
+        self.send.assert_not_awaited()
+        state = Store().load(7)
+        self.assertEqual(state.services, {"доставка": "да"})
+        for i in range(dialog.MAX_HISTORY):
+            dialog.remember(state, str(i), "Уточню.")
+        Store().save(7, state)
+        await self.respond(3, "Напомни итог")
+        context = self.create.await_args.kwargs["messages"][0]["content"][1]["text"]
+        self.assertIn('"доставка": "да"', context)
+        self.assertEqual(self.answer.await_args.args[0], f"Итого 22 000 ₽.\n\n{handlers.OFFER_HANDOFF}")
+        self.send.assert_not_awaited()
+
+    async def test_direct_manager_request_can_skip_remaining_services(self):
+        catalog = sheets.TariffCatalog("Бизнес", ("Бизнес",), {"доставка": "Доставка."})
+        self.create.return_value = model_response(action="submit", scope="current", direct_request=True,
+                                                  tariff="Бизнес")
+        with patch.object(dialog, "get_tariffs", return_value=catalog):
+            await self.respond(1, "Сразу передайте менеджеру заявку на Бизнес")
+        self.assertEqual(self.answer.await_args.args[0], handlers.ASK_PHONE)
+
+    async def test_declined_option_is_closed_when_model_omits_or_repeats_it(self):
+        question = "Нужен звукорежиссёр?"
+        acknowledgement = "Хорошо, без звукорежиссёра."
+        self.create.side_effect = [
+            model_response(
+                action="consult", scope="current", tariff="Бизнес", option_question=question,
+                reply="Комплект «Бизнес» стоит 16 000 ₽.",
+            ),
+            model_response(action="consult", reply=acknowledgement),
+            model_response(action="consult", reply=acknowledgement, option_question=question),
+        ]
+
+        await self.respond(1, "Нужен комплект звука для корпоратива.")
+        self.assertEqual(Store().load(7).option_question, question)
+
+        await self.respond(2, "Не нужен")
+
+        self.assertEqual(self.create.await_count, 3)
+        self.assertEqual(self.answer.await_args.args[0], f"{acknowledgement}\n\n{handlers.OFFER_HANDOFF}")
+        self.assertEqual(Store().load(7).option_question, "")
+        self.send.assert_not_awaited()
+
+    async def test_accepted_option_is_closed_when_model_repeats_it(self):
+        question = "Нужна доставка и подключение? Привезём, подключим и заберём за 4 500 ₽."
+        acknowledgement = "Добавила доставку в расчёт."
+        self.create.side_effect = [
+            model_response(action="consult", scope="current", tariff="Бизнес", reply="Комплект стоит 16 000 ₽.",
+                           option_question=question),
+            model_response(action="consult", scope="current", reply=acknowledgement, option_question=question,
+                           details={"equipment": "С доставкой и подключением"}),
+            model_response(action="consult", reply=acknowledgement),
+        ]
+
+        await self.respond(1, "Нужен комплект звука для корпоратива.")
+        await self.respond(2, "Давайте")
+
+        self.assertEqual(self.answer.await_args.args[0], f"{acknowledgement}\n\n{handlers.OFFER_HANDOFF}")
+        state = Store().load(7)
+        self.assertEqual(state.option_question, "")
+        self.assertEqual(state.details["equipment"], "С доставкой и подключением")
+        self.send.assert_not_awaited()
+
+    async def test_start_excludes_old_dialogue_and_requests_from_new_session(self):
+        store = Store()
+        state = Conversation()
+        old_lead = store.prepare(7, 90, state, {"event": "Старая свадьба", "phone": "+79990000000"})
+        store.finish(7, old_lead, "sent", state)
+        state.start_draft()
+        state.history = [{"role": "assistant", "content": "Старый диалог"}]
+        state.details["event"] = "Старый черновик"
+        state.option_question = "Нужна старая доставка?"
+        state.handoff_offered = True
+        store.save(7, state)
+
+        command = SimpleNamespace(
+            from_user=SimpleNamespace(id=7), chat=SimpleNamespace(id=7), answer=self.answer,
+        )
+        await handlers.start(command)
+        self.assertEqual(store.load(7), Conversation(
+            history=[{"role": "assistant", "content": handlers.WELCOME_MESSAGE}],
+        ))
+        self.create.return_value = model_response(action="consult", reply="Какой формат мероприятия планируете?")
+        await self.respond(91, "Подбираю звук на корпоратив")
+        messages = self.create.await_args.kwargs["messages"]
+        self.assertEqual(messages[1], {"role": "assistant", "content": handlers.WELCOME_MESSAGE})
+        self.assertNotIn("Стар", str(messages))
+        self.assertEqual([item.id for item in store.recent(7, None, None)], [old_lead.id])
+
+    async def test_delivery_replaces_sound_engineer_question_then_continues_the_quote(self):
+        engineer = "Нужен ли звукорежиссёр за 7 000 ₽?"
+        delivery = "Нужна ли доставка с подключением и вывозом за 4 500 ₽?"
+        quote = "С доставкой итоговая стоимость - 23 500 ₽ до 6 часов."
+        location = "Площадка находится в городе?"
+        self.create.side_effect = [
+            model_response(
+                action="consult", scope="current", tariff="Бизнес", option_question=engineer,
+                details={"event": "Корпоратив", "guests": "45", "equipment": "4 микрофона, 5 часов"},
+                reply="Два дополнительных микрофона - 3 000 ₽.\n\nИтого за оборудование 19 000 ₽.",
+            ),
+            model_response(
+                action="consult", scope="current", option_question=delivery,
+                details={"equipment": "4 микрофона, 5 часов, без звукорежиссёра"},
+                reply="Итого за оборудование 19 000 ₽.",
+            ),
+            model_response(
+                action="consult", scope="current", option_question="", next_question=location,
+                details={"equipment": "4 микрофона, 5 часов, доставка, без звукорежиссёра"},
+                reply=quote,
+            ),
+        ]
+
+        await self.respond(1, "Корпоратив на 45 человек, на пять часов. Нужно четыре микрофона.")
+        self.assertEqual(self.answer.await_args.args[0].split("\n\n"), [
+            "Два дополнительных микрофона - 3 000 ₽.", "Итого за оборудование 19 000 ₽.", engineer,
+        ])
+
+        await self.respond(2, "Не нужен")
+        self.assertEqual(self.answer.await_args.args[0], f"Итого за оборудование 19 000 ₽.\n\n{delivery}")
+
+        await self.respond(3, "Да")
+        self.assertEqual(self.answer.await_args.args[0], f"{quote}\n\n{location}")
+        state = Store().load(7)
+        self.assertEqual(state.details["event"], "Корпоратив")
+        self.assertEqual(state.details["guests"], "45")
+        self.assertEqual(state.option_question, "")
+        self.send.assert_not_awaited()
+
+    async def test_retry_cannot_reopen_an_old_request(self):
         store = Store()
         state = Conversation()
         legacy = store.prepare(7, 1, state, {"contact": "@anna", "notes": "Самовывоз"})
         store.finish(7, legacy, "failed", state)
         await self.respond(2, "повтори отправку №1")
         self.send.assert_not_awaited()
-        self.assertEqual(self.answer.await_args.args[0], handlers.ASK_PHONE)
-        await self.respond(3, "8 (999) 123-45-67")
-        self.send.assert_awaited_once()
-        self.assertIn("<b>Телефон:</b> 89991234567", self.send.await_args.args[1])
-        self.assertEqual([(item.id, item.status) for item in store.recent(7, None, None)], [(1, "sent")])
+        self.create.assert_not_awaited()
+        self.assertEqual(self.answer.await_args.args[0], handlers.CLARIFY_REFERENCE)
 
     async def test_opening_guest_count_does_not_depend_on_openrouter(self):
         state = Conversation(history=[{"role": "assistant", "content": handlers.WELCOME_MESSAGE}])
@@ -348,6 +813,7 @@ class DeliveryTests(StorageTestCase):
         saved = Store().load(7)
         self.assertEqual(saved.details["guests"], "25")
         self.assertEqual(saved.history, [
+            {"role": "assistant", "content": "Сколько гостей будет на свадьбе?"},
             {"role": "user", "content": "Здравствуйте, 25"},
             {"role": "assistant", "content": reply},
         ])
@@ -373,59 +839,57 @@ class DeliveryTests(StorageTestCase):
         self.send.assert_not_awaited()
         self.assertEqual(Store().load(7), state)
 
-    async def test_second_event_is_separate_and_changes_only_notify_manager(self):
+    async def test_new_request_button_starts_a_clean_second_request(self):
         self.create.side_effect = [
-            model_response(
-                action="consult", scope="current", details={"date": "25 декабря", "guests": "70"},
-                reply="Нужен ли микрофон?",
-            ),
-            model_response(action="submit", scope="current", details={"contact": "<Анна & Ко>"}),
-            model_response(
-                action="consult", scope="new", details={"date": "10 января", "guests": "20"},
-                reply="Для второго мероприятия подберём отдельный комплект.",
-            ),
+            model_response(action="submit", scope="current", details={"guests": "70", "date": "25 декабря"}),
+            model_response(action="consult", scope="current", details={"guests": "20", "date": "10 января"},
+                           reply="Будут ли танцы?"),
             model_response(action="submit", scope="current", tariff="Бизнес"),
-            model_response(action="consult", reply="По какой из двух заявок нужно передать изменение?"),
-            model_response(action="update", reference=1, change="Будет 90 гостей"),
-            model_response(action="status", reference=1),
         ]
-        await self.respond(1, "25 декабря, 70 гостей")
-        self.assertEqual(Store().load(7).details["guests"], "70")
-        await self.respond(2, "Свяжите с менеджером, контакт <Анна & Ко>, мой номер +79991234567")
-        await self.respond(3, "Ещё одно мероприятие, 10 января, 20 гостей")
-        self.assertNotIn("contact", Store().load(7).details)
-        await self.respond(4, "Берём Бизнес, телефон +79991234568")
+        await self.respond(1, "Передайте заявку. 25 декабря, 70 гостей. Телефон +79991234567")
+        self.assertEqual(self.answer.await_args.args[0], "Заявка №1 передана менеджеру.")
+        button = self.answer.await_args.kwargs["reply_markup"].inline_keyboard[0][0]
+        self.assertEqual(button.text, "Новая заявка")
+
+        await self.respond(2, "Ещё одно мероприятие")
+        await self.respond(3, "Перенесите на пятницу")
+        self.assertIn("Заявка №1 уже передана менеджеру.", self.answer.await_args.args[0])
+        self.create.assert_awaited_once()
+        self.send.assert_awaited_once()
+
+        callback = SimpleNamespace(
+            from_user=SimpleNamespace(id=7), data=button.callback_data, answer=AsyncMock(),
+            message=SimpleNamespace(chat=SimpleNamespace(id=7), answer=self.answer),
+        )
+        await handlers.new_request(callback)
+        callback.answer.assert_awaited_once_with()
+        self.assertEqual(self.answer.await_args.args[0], handlers.WELCOME_MESSAGE)
+        await self.respond(4, "Ещё одно мероприятие, 10 января, 20 гостей")
+        messages = self.create.await_args.kwargs["messages"]
+        self.assertNotIn("25 декабря", str(messages))
+        self.assertNotIn("+79991234567", str(messages))
+        await handlers.new_request(callback)
+        self.assertEqual(Store().load(7).details["guests"], "20")
+
+        await self.respond(5, "Берём Бизнес, телефон +79991234568")
         first, second = reversed(Store().recent(7, None, None))
         self.assertEqual((first.details["guests"], second.details["guests"]), ("70", "20"))
-        first_notice = self.send.await_args_list[0].args[1]
-        second_notice = self.send.await_args_list[1].args[1]
-        self.assertIn("&lt;Анна &amp; Ко&gt;", first_notice)
-        self.assertIn("10 января", second_notice)
-        self.assertNotIn("25 декабря", second_notice)
-
-        await self.respond(5, "Перенесите на пятницу")
-        self.assertIn("По какой", self.answer.await_args.args[0])
-        await self.respond(6, "В заявке №1 будет 90 гостей")
-        self.assertIn("Уточнение к заявке №1", self.send.await_args.args[1])
-        self.assertIn("90 гостей", self.send.await_args.args[1])
-        self.assertEqual(Store().recent(7, None, None)[-1].details["guests"], "70")
-        await self.respond(7, "Заявка №1 уже передана?")
-        self.assertEqual(self.answer.await_args.args[0], "Заявка №1 передана менеджеру.")
-        self.assertEqual(self.send.await_count, 3)
+        self.assertIn("10 января", self.send.await_args_list[1].args[1])
+        self.assertEqual(Store().load(7).submitted_id, second.id)
+        await handlers.new_request(callback)
+        self.assertEqual(Store().load(7).submitted_id, second.id)
+        self.assertEqual(self.send.await_count, 2)
 
     async def test_wedding_tariffs_show_catalog_names_only_in_manager_notices(self):
         self.create.side_effect = [
             model_response(
                 action="consult", scope="current", details={"event": "Свадьба"},
                 reply="Для свадьбы подойдут «Комплект для танцев» и «Комплект для большого зала».",
+                next_question="Какой вариант вам подходит?",
             ),
             model_response(
                 action="submit", scope="current", tariff="корпоратив с танцами",
                 tariff_display_name="Комплект для танцев",
-            ),
-            model_response(
-                action="update", reference=1, change="Клиент просит заменить комплект",
-                tariff="Большой корпоратив", tariff_display_name="Комплект для большого зала",
             ),
         ]
         with patch.object(dialog, "get_tariffs", return_value=sheets.TariffCatalog(
@@ -442,9 +906,7 @@ class DeliveryTests(StorageTestCase):
         self.assertIn(
             "Комплект для танцев (Корпоратив с танцами)", self.send.await_args_list[0].args[1],
         )
-        self.assertIn(
-            "Комплект для большого зала (Большой корпоратив)", self.send.await_args_list[1].args[1],
-        )
+        self.send.assert_awaited_once()
 
     async def test_known_failure_preserves_draft_and_retries_the_same_request(self):
         telegram_method = SendMessage(chat_id=-123, text="test")
@@ -494,39 +956,60 @@ class DeliveryTests(StorageTestCase):
         self.assertEqual(self.create.await_count, 1)
         self.assertEqual(Store().recent(7, None, None)[0].status, "sent")
 
-    async def test_repeat_confirmation_and_another_users_reference_do_not_send(self):
-        self.create.side_effect = [
-            model_response(action="submit", scope="current", tariff="Бизнес"),
-            model_response(action="submit", scope="current", tariff="Бизнес"),
-            model_response(action="update", reference=1, change="Отмена"),
-        ]
+    async def test_submitted_session_blocks_text_contact_voice_and_commands(self):
+        self.create.return_value = model_response(action="submit", scope="current", tariff="Бизнес")
         await self.respond(1, "Выбираю Бизнес. Телефон +79991234567")
         await self.respond(2, "Да, подтверждаю Бизнес")
-        await self.respond(1, "Отмените заявку №1", user_id=8)
-        self.assertEqual(self.send.await_count, 1)
-        self.assertEqual(self.answer.await_args.args[0], handlers.CLARIFY_REFERENCE)
+        await self.respond(3, "", contact=SimpleNamespace(user_id=7, phone_number="79991234567"))
+        message = SimpleNamespace(from_user=SimpleNamespace(id=7), answer=self.answer)
+        with patch.object(handlers.transcribe, "transcribe", new_callable=AsyncMock) as transcribe:
+            await handlers.handle_voice(message)
+            transcribe.assert_not_awaited()
+        await handlers.start(message)
+        await handlers.reset(message)
+        await handlers.handle_unsupported(message)
+        for answer in self.answer.await_args_list[1:]:
+            self.assertIn("Заявка №1 уже передана менеджеру.", answer.args[0])
+            self.assertEqual(answer.kwargs["reply_markup"].inline_keyboard[0][0].text, "Новая заявка")
+        self.create.assert_awaited_once()
+        self.send.assert_awaited_once()
+        self.assertEqual(Store().load(7).submitted_id, 1)
 
-    async def test_draft_and_sent_lead_survive_process_restart_and_reset_keeps_lead(self):
-        self.create.side_effect = [
-            model_response(action="submit", scope="current", details={"guests": "70"}),
-            model_response(action="consult", scope="new", details={"date": "15 февраля"}, reply="Сколько гостей?"),
-        ]
+    async def test_submitted_state_and_archived_request_survive_process_restart(self):
+        self.create.return_value = model_response(action="submit", scope="current", details={"guests": "70"})
         await self.respond(1, "Передайте заявку на 70 гостей. Телефон +79991234567")
-        await self.respond(2, "Ещё одно мероприятие 15 февраля")
         result = await asyncio.to_thread(
             subprocess.run,
             [sys.executable, "-c", """
 from bot.storage import Store
 store = Store()
-assert store.load(7).details == {"date": "15 февраля"}
+state = store.load(7)
+assert state.submitted_id == 1
+assert not state.details and not state.history
 assert store.recent(7, None, None)[0].status == "sent"
 """],
             capture_output=True, text=True, timeout=5,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        await handlers.reset(SimpleNamespace(from_user=SimpleNamespace(id=7), answer=self.answer))
-        self.assertEqual(Store().load(7), Conversation())
-        self.assertEqual(Store().recent(7, None, None)[0].details, {"guests": "70", "phone": "+79991234567"})
+        await self.respond(2, "Ещё одно мероприятие")
+        self.assertIn("Заявка №1 уже передана менеджеру.", self.answer.await_args.args[0])
+        self.create.assert_awaited_once()
+
+    async def test_existing_sent_dialogue_gets_new_request_button_after_upgrade(self):
+        store = Store()
+        state = Conversation()
+        lead = store.prepare(7, 1, state, {"event": "Свадьба"})
+        store.finish(7, lead, "sent", state)
+        legacy_state = {"history": [{"role": "assistant", "content": "Заявка передана менеджеру."}]}
+        with store.connect() as db:
+            db.execute("UPDATE conversations SET state = ? WHERE user_id = ?", (json.dumps(legacy_state), 7))
+
+        await self.respond(2, "Хочу оформить ещё одну заявку")
+
+        self.create.assert_not_awaited()
+        self.assertIn(f"Заявка №{lead.id} уже передана менеджеру.", self.answer.await_args.args[0])
+        self.assertEqual(self.answer.await_args.kwargs["reply_markup"].inline_keyboard[0][0].text, "Новая заявка")
+
 
 class RoutingTests(StorageTestCase):
     async def test_refresh_prices_only_updates_from_the_leads_group(self):
@@ -585,6 +1068,7 @@ class RoutingTests(StorageTestCase):
         release_first = asyncio.Event()
         received = []
         sent = []
+        callbacks = []
 
         def update(number, user_id=10, chat_type="private", **payload):
             return Update.model_validate({
@@ -605,13 +1089,15 @@ class RoutingTests(StorageTestCase):
                 return True
             if isinstance(method, SendMessage):
                 sent.append((method.chat_id, method.text))
+            if isinstance(method, AnswerCallbackQuery):
+                callbacks.append(method.callback_query_id)
 
-        async def chat(state, text, deliveries):
+        async def chat(state, text):
             received.append(text)
             if text == "Первый":
                 first_started.set()
                 await release_first.wait()
-            return dialog.Decision(action="consult", reply=f"Ответ: {text}"), None
+            return dialog.Decision(action="consult", reply=f"Ответ: {text}. Какой формат планируете?"), None
 
         async def polling(dispatcher, bot):
             await dispatcher.feed_update(bot, update(1, text="/start"))
@@ -629,6 +1115,20 @@ class RoutingTests(StorageTestCase):
                 await asyncio.gather(first, voice, reset)
             await dispatcher.feed_update(bot, update(6, -123, chat_type="group", text="Группа"))
             self.assertEqual(Store().load(10), Conversation())
+            Store().save(10, Conversation(submitted_id=42))
+            await dispatcher.feed_update(bot, Update.model_validate({
+                "update_id": 7,
+                "callback_query": {
+                    "id": "new-request-button",
+                    "from": {"id": 10, "is_bot": False, "first_name": "Тест"},
+                    "chat_instance": "private-chat",
+                    "data": "new_request:42",
+                    "message": {"message_id": 42, "date": 1, "chat": {"id": 10, "type": "private"}},
+                },
+            }))
+            self.assertEqual(Store().load(10), Conversation(
+                history=[{"role": "assistant", "content": handlers.WELCOME_MESSAGE}],
+            ))
             await bot.session.close()
 
         env = {
@@ -647,6 +1147,12 @@ class RoutingTests(StorageTestCase):
             await main.main()
 
         private_answers = [text for chat_id, text in sent if chat_id == 10]
-        self.assertEqual(private_answers[:3], [handlers.WELCOME_MESSAGE, "Ответ: Первый", "Ответ: Голос"])
+        self.assertEqual(private_answers[:3], [
+            handlers.WELCOME_MESSAGE,
+            "Ответ: Первый. Какой формат планируете?",
+            "Ответ: Голос. Какой формат планируете?",
+        ])
         self.assertTrue(private_answers[3].startswith("Диалог и черновик сброшены"))
+        self.assertEqual(private_answers[4], handlers.WELCOME_MESSAGE)
+        self.assertEqual(callbacks, ["new-request-button"])
         self.assertEqual(received, ["Первый", "Другой", "Голос"])

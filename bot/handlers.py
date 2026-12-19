@@ -11,7 +11,10 @@ from aiogram import Router, F
 from aiogram.enums import ChatAction, ChatType
 from aiogram.exceptions import TelegramAPIError, TelegramNetworkError, TelegramRetryAfter, TelegramServerError
 from aiogram.filters import CommandStart, Command
-from aiogram.types import KeyboardButton, Message, ReplyKeyboardMarkup, ReplyKeyboardRemove
+from aiogram.types import (
+    CallbackQuery, InaccessibleMessage, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, Message,
+    ReplyKeyboardMarkup, ReplyKeyboardRemove,
+)
 from openai import APIError
 from bot import dialog, sheets, transcribe
 from bot.storage import Conversation, Delivery, PendingDelivery, Store
@@ -26,8 +29,8 @@ WELCOME_MESSAGE = (
 
 REQUEST_FAILED = "Произошла ошибка. Попробуйте повторить сообщение чуть позже."
 ASK_PHONE = (
-    "Чтобы передать запрос менеджеру, оставьте свой номер телефона. "
-    "Нажмите «Поделиться номером» или напишите его в чат."
+    "Нажмите «Поделиться номером» или напишите номер в чат.\n\n"
+    "Какой телефон указать для связи с менеджером?"
 )
 CONTACT_KEYBOARD = ReplyKeyboardMarkup(
     keyboard=[[KeyboardButton(text="Поделиться номером", request_contact=True)]],
@@ -40,9 +43,11 @@ PHONE_IN_TEXT = re.compile(
     r"(?P<number>\+?[0-9(][0-9() \u00a0\u202f-]*[0-9])(?!\w)",
     re.IGNORECASE,
 )
-CLARIFY_REFERENCE = "Уточните номер заявки или дату мероприятия, о котором идёт речь."
-REFERENCE = re.compile(r"(?:№|#|\bномер\s+)\s*([0-9]{1,18})(?![0-9])", re.IGNORECASE)
+CLARIFY_REFERENCE = "Эту отправку нельзя повторить из текущего диалога."
+OFFER_HANDOFF = "Передать заявку менеджеру?"
+CONFIRM_HANDOFF = re.compile(r"(?:да|давайте|конечно|согласна?|подтверждаю|передавайте|передайте)[.!]?", re.IGNORECASE)
 RETRY = re.compile(r"повтори отправку №\s*([0-9]{1,18})[.!]?", re.IGNORECASE)
+NEW_REQUEST = "new_request:"
 GUEST_COUNT = re.compile(
     r"(?:(?:здравствуйте|привет|добрый (?:день|вечер)|доброе утро)[,.!]?\s+)?"
     r"([1-9][0-9]{0,5})(?:\s+(?:человека?|гост(?:ь|я|ей)|чел\.?))?[.!]?",
@@ -69,18 +74,60 @@ def _phone_from_text(text: str) -> str | None:
     return None
 
 
+def _new_request_button(submitted_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Новая заявка", callback_data=f"{NEW_REQUEST}{submitted_id}"),
+    ]])
+
+
+async def _reply_if_submitted(message: Message, state: Conversation) -> bool:
+    if state.submitted_id is None:
+        return False
+    await message.answer(
+        f"Заявка №{state.submitted_id} уже передана менеджеру. Для другого мероприятия нажмите «Новая заявка».",
+        reply_markup=_new_request_button(state.submitted_id),
+    )
+    return True
+
+
+async def _start_request(message: Message) -> None:
+    state = Conversation(history=[{"role": "assistant", "content": WELCOME_MESSAGE}])
+    await asyncio.to_thread(Store().save, message.chat.id, state)
+    await message.answer(WELCOME_MESSAGE, reply_markup=ReplyKeyboardRemove())
+
+
 @router.message(CommandStart(), F.chat.type == ChatType.PRIVATE)
 async def start(message: Message) -> None:
-    state = Conversation(history=[{"role": "assistant", "content": WELCOME_MESSAGE}])
-    await asyncio.to_thread(Store().save, message.from_user.id, state)
-    await message.answer(WELCOME_MESSAGE, reply_markup=ReplyKeyboardRemove())
+    state = await asyncio.to_thread(Store().load, message.from_user.id)
+    if not await _reply_if_submitted(message, state):
+        await _start_request(message)
+
+
+@router.callback_query(F.data.startswith(NEW_REQUEST), F.message.chat.type == ChatType.PRIVATE)
+async def new_request(callback: CallbackQuery) -> None:
+    state = await asyncio.to_thread(Store().load, callback.from_user.id)
+    message = callback.message
+    if (
+        message is None or isinstance(message, InaccessibleMessage)
+        or state.submitted_id is None or callback.data != f"{NEW_REQUEST}{state.submitted_id}"
+    ):
+        await callback.answer("Эта кнопка уже неактуальна.")
+        return
+    await callback.answer()
+    await _start_request(message)
 
 
 @router.message(Command("reset"), F.chat.type == ChatType.PRIVATE)
 async def reset(message: Message) -> None:
-    await asyncio.to_thread(Store().save, message.from_user.id, Conversation())
+    store = Store()
+    user_id = message.from_user.id
+    state = await asyncio.to_thread(store.load, user_id)
+    if await _reply_if_submitted(message, state):
+        return
+    state.clear_draft()
+    await asyncio.to_thread(store.save, user_id, state)
     await message.answer(
-        "Диалог и черновик сброшены. Расскажите, чем вам помочь.", reply_markup=ReplyKeyboardRemove(),
+        "Диалог и черновик сброшены. Чем могу помочь?", reply_markup=ReplyKeyboardRemove(),
     )
 
 
@@ -100,10 +147,6 @@ async def refresh_prices(message: Message) -> None:
 async def _notify_admin(message: Message, delivery: Delivery) -> str:
     user = message.from_user
     username = f"@{escape(user.username)}" if user.username else "без username"
-    header = (
-        f"Уточнение к заявке №{delivery.lead_id} (сообщение {delivery.reference})"
-        if delivery.lead_id else f"Новая заявка {delivery.reference}"
-    )
     fields = delivery.details.copy()
     tariff_display_name = fields.pop("tariff_display_name", "")
     tariff = fields.get("tariff")
@@ -111,10 +154,13 @@ async def _notify_admin(message: Message, delivery: Delivery) -> str:
         fields["tariff"] = f"{tariff_display_name} ({tariff})"
     details = "\n".join(
         f"<b>{dialog.DETAIL_LABELS[key]}:</b> {escape(value)}"
-        for key, value in fields.items() if value
+        for key, value in fields.items() if value and key != "quote"
     )
+    if quote := fields.get("quote"):
+        quote_section = f"<b>{dialog.DETAIL_LABELS['quote']}</b>\n{escape(quote)}"
+        details = f"{details}\n\n{quote_section}" if details else quote_section
     admin_text = (
-        f"<b>{header}</b>\n\n"
+        f"<b>Новая заявка {delivery.reference}</b>\n\n"
         f"<b>Имя:</b> {escape(user.full_name)}\n"
         f"<b>Username:</b> {username}\n"
         f"<b>Telegram ID:</b> {user.id}\n\n"
@@ -143,32 +189,33 @@ def _delivery_reply(delivery: Delivery, status: str) -> str:
         return f"Не удалось подтвердить отправку {delivery.reference}. Уточните у менеджера по этому номеру."
     if status == "failed":
         return f"Запрос {delivery.reference} не дошёл до менеджера. Напишите «повтори отправку {delivery.reference}»."
-    if delivery.lead_id:
-        return f"Запрос на изменение по заявке №{delivery.lead_id} передан менеджеру. Номер уточнения {delivery.reference}."
     return f"Заявка {delivery.reference} передана менеджеру."
 
 
 async def _send(
     message: Message, store: Store, state: Conversation, details: dict[str, str],
-    *, lead_id: int | None = None, draft_id: str | None = None, retry: Delivery | None = None,
+    *, draft_id: str | None = None, retry: Delivery | None = None,
 ) -> str | None:
     phone = _normalize_phone(details.get("phone", ""))
     if phone is None:
-        state.pending_delivery = PendingDelivery(details.copy(), lead_id, draft_id, retry.id if retry else None)
+        state.pending_delivery = PendingDelivery(details.copy(), draft_id=draft_id, retry_id=retry.id if retry else None)
         return ASK_PHONE
 
     user_id = message.from_user.id
     state.pending_delivery = None
+    if state.services:
+        details = {**details, "services": ", ".join(f"{k} - {v}" for k, v in state.services.items())}
     delivery = await asyncio.to_thread(
         store.prepare, user_id, message.message_id, state, {**details, "phone": phone},
-        lead_id=lead_id, draft_id=draft_id, retry=retry,
+        draft_id=draft_id, retry=retry,
     )
     if delivery is None:
         return None
 
     status = await _notify_admin(message, delivery)
-    if status == "sent" and delivery.draft_id and delivery.draft_id == state.draft_id:
+    if status == "sent":
         state.clear_draft()
+        state.submitted_id = delivery.id
     await asyncio.to_thread(store.finish, user_id, delivery, status, state)
     return _delivery_reply(delivery, status)
 
@@ -190,9 +237,17 @@ async def _while_typing(message: Message):
         await asyncio.gather(typing, return_exceptions=True)
 
 
+def _priced_order(state: Conversation) -> tuple[str | None, str | None, str | None, dict[str, str]]:
+    return (
+        state.details.get("tariff"),
+        state.details.get("equipment"),
+        state.details.get("venue"),
+        {service: choice for service, choice in state.services.items() if choice != "нет"},
+    )
+
+
 async def _reply(
-    message: Message, text: str, store: Store, state: Conversation, deliveries: list[Delivery],
-    reference: int | None, phone: str | None,
+    message: Message, text: str, store: Store, state: Conversation, attempt: Delivery | None, phone: str | None,
 ) -> str | None:
     if not state.draft_id and state.history == [
         {"role": "assistant", "content": WELCOME_MESSAGE},
@@ -201,33 +256,24 @@ async def _reply(
             state.start_draft()
             state.details["guests"] = guests[1]
             return (
-                f"Поняла, гостей будет {guests[1]}. Какой формат мероприятия планируете? "
-                "Например, презентация, юбилей, свадьба или что-то другое."
+                f"Поняла, гостей будет {guests[1]}.\n\nКакой формат мероприятия планируете "
+                "- презентацию, юбилей, свадьбу или что-то другое?"
             )
 
     retry_command = RETRY.fullmatch(text.strip())
     if retry_command:
-        decision = dialog.Decision(action="retry", reference=int(retry_command[1]), reply="")
+        if attempt is None or attempt.id != int(retry_command[1]):
+            return CLARIFY_REFERENCE
+        if attempt.status != "failed":
+            return _delivery_reply(attempt, attempt.status)
+        details = {**state.details, "phone": phone} if phone else state.details
+        return await _send(message, store, state, details, draft_id=state.draft_id, retry=attempt)
+    if state.handoff_offered and CONFIRM_HANDOFF.fullmatch(text.strip()):
+        decision = dialog.Decision(action="submit", scope="current", reply="")
         tariff = None
     else:
-        decision, tariff = await dialog.chat(state, text, deliveries)
-    target_id = reference if reference is not None else decision.reference
-    target = next((item for item in deliveries if item.id == target_id), None)
-
-    if decision.action == "status":
-        return _delivery_reply(target, target.status) if target else CLARIFY_REFERENCE
-
-    if decision.action == "retry":
-        if target is None:
-            return CLARIFY_REFERENCE
-        if target.status != "failed":
-            return _delivery_reply(target, target.status)
-        details = state.details if target.draft_id and target.draft_id == state.draft_id else target.details
-        if phone:
-            details = {**details, "phone": phone}
-        return await _send(
-            message, store, state, details, lead_id=target.lead_id, draft_id=target.draft_id, retry=target,
-        )
+        decision, tariff = await dialog.chat(state, text)
+    state.handoff_offered = False
 
     tariff_details = {}
     if tariff:
@@ -236,32 +282,21 @@ async def _reply(
             tariff_details["tariff_display_name"] = display_name
     unknown_tariff = decision.tariff and tariff is None
 
-    if decision.action == "update":
-        if target is None or target.status != "sent" or target.lead_id or not decision.change.strip():
-            return CLARIFY_REFERENCE
-        if unknown_tariff:
-            return "Какой вариант вы хотите передать менеджеру?"
-        details = {"change": decision.change.strip(), **tariff_details}
-        last_update = next((item for item in deliveries if item.lead_id == target.id), None)
-        if update_phone := phone or target.details.get("phone"):
-            details["phone"] = update_phone
-        if last_update and last_update.details == details:
-            if last_update.status != "failed":
-                return _delivery_reply(last_update, last_update.status)
-            return await _send(
-                message, store, state, details, lead_id=target.id, retry=last_update,
-            )
-        return await _send(message, store, state, details, lead_id=target.id)
-
     if decision.scope == "new":
         state.start_draft()
+        attempt = None
     elif state.draft_id is None and (
         (phone and decision.action == "consult")
-        or (not deliveries and (decision.scope == "current" or decision.action == "submit"))
+        or decision.scope == "current" and decision.action == "consult"
+        or decision.action == "submit" or decision.offer_handoff
     ):
-        state.start_draft()
+        state.start_draft(preserve_history=True)
 
-    if state.draft_id and (decision.scope != "none" or decision.action == "submit"):
+    order_before = _priced_order(state)
+    active = state.draft_id and (decision.scope != "none" or decision.action == "submit")
+    if active:
+        for item in decision.service_answers:
+            state.services[item.service] = item.choice
         for key, value in decision.details.model_dump(exclude_none=True).items():
             if key == "contact" and _phone_from_text(value):
                 continue
@@ -269,27 +304,60 @@ async def _reply(
                 state.details[key] = value.strip()
             else:
                 state.details.pop(key, None)
+        if decision.tariff == "" or (tariff and tariff != state.details.get("tariff")):
+            state.details.pop("tariff", None)
+            state.details.pop("tariff_display_name", None)
+        state.details.update(tariff_details)
     if state.draft_id and phone:
         state.details["phone"] = phone
 
+    quote = dialog.format_quote(decision.quote) if decision.quote else ""
+    if active:
+        order_changed = order_before != _priced_order(state)
+        if order_changed or decision.quote == []:
+            state.details.pop("quote", None)
+        if quote and (decision.action == "consult" or "quote" not in state.details):
+            state.details["quote"] = quote
+
     if decision.action == "consult":
-        return dialog.telegram_html(decision.reply)
+        reply = dialog.telegram_html(decision.reply.strip())
+        if quote:
+            reply = f"{reply}\n\n{escape(quote)}" if reply else escape(quote)
+        if state.draft_id and decision.option_question is not None:
+            option_question = decision.option_question.strip()
+            if not option_question or "?" in option_question:
+                state.option_question = option_question
+                state.option_service = (decision.option_service or "") if option_question else ""
+        if "?" in reply:
+            return reply
+        if decision.next_question and "?" in decision.next_question:
+            question = dialog.telegram_html(decision.next_question.strip())
+            separator = " " if dialog.GUEST_COUNT_ACKNOWLEDGEMENT.fullmatch(reply) else "\n\n"
+            return f"{reply}{separator}{question}"
+        if state.option_question and (decision.option_question or decision.offer_handoff):
+            return f"{reply}\n\n{dialog.telegram_html(state.option_question)}"
+        if state.draft_id and decision.offer_handoff:
+            if not quote and (saved_quote := state.details.get("quote")):
+                reply = f"{reply}\n\n{escape(saved_quote)}"
+            state.handoff_offered = True
+            return f"{reply}\n\n{OFFER_HANDOFF}"
+        if state.pending_delivery:
+            return f"{reply}\n\n{ASK_PHONE}"
+        if state.option_question:
+            question = dialog.telegram_html(state.option_question)
+        elif decision.scope != "none" and state.details.get("tariff"):
+            state.handoff_offered = True
+            question = OFFER_HANDOFF
+        else:
+            return reply
+        return f"{reply}\n\n{question}"
 
     if unknown_tariff:
         return "Какой вариант вы хотите передать менеджеру?"
-    if not state.draft_id or (deliveries and not state.details):
-        return "Это заявка на новое мероприятие или вопрос по уже переданной? Если мероприятие новое, расскажите о нём."
-    if tariff:
-        state.details.pop("tariff_display_name", None)
-        state.details.update(tariff_details)
-
-    previous_attempt = next(
-        (item for item in deliveries if item.draft_id == state.draft_id), None,
-    )
-    if previous_attempt and previous_attempt.status != "failed":
-        return _delivery_reply(previous_attempt, previous_attempt.status)
+    if attempt and attempt.status != "failed":
+        return _delivery_reply(attempt, attempt.status)
     return await _send(
-        message, store, state, state.details, draft_id=state.draft_id, retry=previous_attempt,
+        message, store, state, state.details, draft_id=state.draft_id, retry=attempt,
     )
 
 
@@ -302,19 +370,18 @@ async def _respond(message: Message, text: str) -> None:
         if await asyncio.to_thread(store.seen, user_id, message.message_id):
             return
         state = await asyncio.to_thread(store.load, user_id)
+        if await _reply_if_submitted(message, state):
+            return
         pending = state.pending_delivery
         contact = getattr(message, "contact", None)
         if contact is not None:
             phone = _normalize_phone("+" + contact.phone_number.lstrip("+")) if contact.user_id == user_id else None
         else:
             phone = _phone_from_text(text)
-        match = REFERENCE.search(text)
-        reference = int(match[1]) if match else None
-        lookup_id = pending.retry_id if pending and phone and pending.retry_id else reference
-        deliveries = await asyncio.to_thread(store.recent, user_id, lookup_id, state.draft_id)
+        attempt = await asyncio.to_thread(store.draft_delivery, user_id, state.draft_id)
         stage = "prepare_reply"
         if pending and phone:
-            retry = next((item for item in deliveries if item.id == pending.retry_id), None)
+            retry = attempt if attempt and attempt.id == pending.retry_id else None
             if pending.retry_id and (retry is None or retry.status != "failed"):
                 state.pending_delivery = None
                 reply = _delivery_reply(retry, retry.status) if retry else CLARIFY_REFERENCE
@@ -325,26 +392,29 @@ async def _respond(message: Message, text: str) -> None:
                     details = state.details
                 reply = await _send(
                     message, store, state, details,
-                    lead_id=pending.lead_id, draft_id=pending.draft_id, retry=retry,
+                    draft_id=pending.draft_id, retry=retry,
                 )
         elif contact is not None:
             if phone is None:
-                reply = "Поделитесь своим номером через кнопку или напишите его в чат."
+                reply = "Какой у вас номер телефона?"
             else:
                 if state.draft_id is None:
                     state.start_draft()
                 state.details["phone"] = phone
                 reply = "Номер телефона сохранила. Чем могу помочь?"
         else:
-            reply = await _reply(message, text, store, state, deliveries, reference, phone)
+            reply = await _reply(message, text, store, state, attempt, phone)
         if reply is None:
             return
         stage = "save_state"
-        dialog.remember(state, "Клиент отправил контакт." if contact is not None else text, reply)
-        await asyncio.to_thread(store.save, user_id, state)
+        if state.submitted_id is not None:
+            markup = _new_request_button(state.submitted_id)
+        else:
+            dialog.remember(state, "Клиент отправил контакт." if contact is not None else text, reply)
+            await asyncio.to_thread(store.save, user_id, state)
         if state.pending_delivery:
             markup = CONTACT_KEYBOARD
-        elif pending:
+        elif pending and markup is None:
             markup = ReplyKeyboardRemove()
     except dialog.CompletionError as error:
         logger.error("Ошибка ответа OpenRouter: message_id=%s reason=%s generation_id=%s",
@@ -369,6 +439,9 @@ async def _respond(message: Message, text: str) -> None:
 
 @router.message(F.voice, F.chat.type == ChatType.PRIVATE)
 async def handle_voice(message: Message) -> None:
+    state = await asyncio.to_thread(Store().load, message.from_user.id)
+    if await _reply_if_submitted(message, state):
+        return
     async with _while_typing(message):
         try:
             file = await message.bot.get_file(message.voice.file_id)
@@ -397,4 +470,6 @@ async def handle_contact(message: Message) -> None:
 
 @router.message(F.chat.type == ChatType.PRIVATE)
 async def handle_unsupported(message: Message) -> None:
-    await message.answer("Напишите ваш вопрос текстом или отправьте голосовое сообщение.")
+    state = await asyncio.to_thread(Store().load, message.from_user.id)
+    if not await _reply_if_submitted(message, state):
+        await message.answer("Можете написать ваш вопрос текстом или отправить голосовое сообщение?")

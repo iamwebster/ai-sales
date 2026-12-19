@@ -1,8 +1,9 @@
 import asyncio
 import logging
 import os
+import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import gspread
 from google.auth.exceptions import TransportError
@@ -21,6 +22,7 @@ SCOPES = [
 class TariffCatalog:
     description: str
     names: tuple[str, ...]
+    services: dict[str, str] = field(default_factory=dict)
 
 
 _cache: TariffCatalog | None = None
@@ -30,7 +32,7 @@ _gspread_client: gspread.Client | None = None
 _spreadsheet: gspread.Spreadsheet | None = None
 CACHE_TTL = 60 * 60  # 1 час
 RETRY_DELAY = 5
-NAME_HEADERS = ("тариф", "название тарифа", "название", "tariff", "plan", "name")
+NAME_HEADERS = ("тариф", "название тарифа", "позиция", "название", "tariff", "plan", "name")
 
 
 def _get_client() -> gspread.Client:
@@ -40,6 +42,19 @@ def _get_client() -> gspread.Client:
         _gspread_client = gspread.authorize(creds)
         _gspread_client.set_timeout((5, 10))
     return _gspread_client
+
+
+def service_name(text: str) -> str:
+    text = text.casefold().replace("ё", "е")
+    if re.search(r"достав|привез|привоз|самовывоз", text):
+        return "доставка"
+    if re.search(r"звукорежисс|специалист по звуку|звукооператор", text):
+        return "звукорежиссёр"
+    if "стойк" in text:
+        return "микрофон на стойке"
+    if "микрофон" in text:
+        return "дополнительный микрофон"
+    return ""
 
 
 def _read_tariffs() -> TariffCatalog:
@@ -56,16 +71,31 @@ def _read_tariffs() -> TariffCatalog:
     name_key = next((headers[key] for key in NAME_HEADERS if key in headers), next(iter(rows[0])))
     lines = []
     names = []
+    services = {}
     for row in rows:
         name_value = row[name_key]
         name = str(name_value).strip() if name_value is not None else ""
         if not name:
             continue
-        names.append(name)
+        category = str(row.get(headers.get("категория"), "")).strip().casefold()
+        if category == "доплата":
+            # Overtime is a pricing condition. Both delivery zones share one choice.
+            if not re.search(r"дополнительный час|дольше .*час", name, re.I):
+                key = service_name(name) or name
+                price = row.get(headers.get("цена, ₽"))
+                unit = row.get(headers.get("единица"))
+                cost = f" - {price} ₽" if price else ""
+                if cost and unit:
+                    cost += f" ({unit})"
+                if not cost:
+                    cost = " - " + (row.get(headers.get("условия")) or "стоимость уточнит менеджер")
+                services[key] = services.get(key, "") + f"{name}{cost}. "
+        else:
+            names.append(name)
         parts = [f"{key}: {value}" for key, value in row.items() if value is not None and value != ""]
         lines.append(" | ".join(parts))
     description = "\n".join(lines) or "В каталоге сейчас нет доступных тарифов."
-    return TariffCatalog(description, tuple(names))
+    return TariffCatalog(description, tuple(names), services)
 
 
 async def get_tariffs(*, force_refresh: bool = False) -> TariffCatalog:
