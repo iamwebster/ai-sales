@@ -1,4 +1,5 @@
 import os
+import tomllib
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -9,6 +10,8 @@ SOUND_RENTAL = ROOT / "profiles" / "sound-rental"
 
 @dataclass(frozen=True)
 class SalesProfile:
+    directory: Path
+    labels: dict[str, str]
     prompt: str
     welcome: str
     sound_rental: bool
@@ -33,7 +36,31 @@ def _load_profile(configured_path: str) -> SalesProfile:
     if len(welcome) > 4096:
         raise RuntimeError(f"Приветствие в {welcome_path} должно содержать не больше 4096 символов.")
     common = _read_text(ROOT / "bot" / "system_prompt.md")
-    return SalesProfile(f"{common}\n\nНАСТРОЙКИ БИЗНЕСА\n\n{prompt}", welcome, directory == SOUND_RENTAL)
+    settings_path = directory / "profile.toml"
+    try:
+        settings = tomllib.loads(_read_text(settings_path)) if settings_path.exists() else {}
+    except tomllib.TOMLDecodeError as error:
+        raise RuntimeError(f"Ошибка в {settings_path}: {error}") from error
+    sound = settings.pop("sound_rental", False)
+    labels = settings.pop("labels", {})
+    if settings or not isinstance(sound, bool) or not isinstance(labels, dict):
+        raise RuntimeError(f"Проверьте sound_rental и [labels] в {settings_path}")
+    allowed = {"event", "venue", "guests", "equipment", "date", "budget", "notes", "contact", "tariff"}
+    if not labels.keys() <= allowed or any(
+        not isinstance(value, str) or not 1 <= len(value.strip()) <= 60 for value in labels.values()
+    ):
+        raise RuntimeError(f"Проверьте названия полей [labels] в {settings_path}")
+    if not sound:
+        labels = {
+            "event": "Задача", "venue": "Место", "guests": "Количество",
+            "equipment": "Состав заказа", "tariff": "Выбранная позиция", **labels,
+        }
+    prompt = f"{common}\n\nНАСТРОЙКИ БИЗНЕСА\n\n{prompt}"
+    if labels:
+        prompt += "\n\nЗначение полей заявки для этого бизнеса:\n" + "\n".join(
+            f"{key}: {label}" for key, label in labels.items()
+        )
+    return SalesProfile(directory, labels, prompt, welcome, sound)
 
 
 def get_profile() -> SalesProfile:

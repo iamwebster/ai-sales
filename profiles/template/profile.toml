@@ -1,0 +1,6 @@
+[labels]
+event = "Задача"
+venue = "Место"
+guests = "Количество"
+equipment = "Состав заказа"
+tariff = "Выбранная позиция"

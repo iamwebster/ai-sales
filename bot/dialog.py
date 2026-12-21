@@ -364,7 +364,7 @@ def _resolve_options(decision: Decision, state: Conversation, catalog: TariffCat
         decision.action = "consult"
         decision.scope = "new" if new else "current"
         decision.offer_handoff = True
-        decision.reply = "Учла ваш выбор."
+        decision.reply = "Ваш выбор учтён."
 
     # Some responses put the offer in reply instead of the structured field.
     if match := re.search(r"[^.!?\n]*\?", decision.reply):
@@ -376,7 +376,7 @@ def _resolve_options(decision: Decision, state: Conversation, catalog: TariffCat
                 prefix, _, suffix = decision.reply.rpartition("\n\n")
                 if question in suffix and re.search(r"можно добавить|предлагаю|можем добавить", suffix, re.I):
                     body = prefix
-            decision.reply = body or "Учла ваш выбор."
+            decision.reply = body or "Ваш выбор учтён."
             if not key:
                 decision.offer_handoff = True
             elif key not in known and not decision.option_question and not decision.next_question:

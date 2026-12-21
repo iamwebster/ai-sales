@@ -150,8 +150,9 @@ async def _notify_admin(message: Message, delivery: Delivery) -> str:
     tariff = fields.get("tariff")
     if tariff and tariff_display_name and tariff_display_name != tariff:
         fields["tariff"] = f"{tariff_display_name} ({tariff})"
+    labels = dialog.DETAIL_LABELS | get_profile().labels
     details = "\n".join(
-        f"<b>{dialog.DETAIL_LABELS[key]}:</b> {escape(value)}"
+        f"<b>{escape(labels[key])}:</b> {escape(value)}"
         for key, value in fields.items() if value and key != "quote"
     )
     if quote := fields.get("quote"):
@@ -235,11 +236,12 @@ async def _while_typing(message: Message):
         await asyncio.gather(typing, return_exceptions=True)
 
 
-def _priced_order(state: Conversation) -> tuple[str | None, str | None, str | None, dict[str, str]]:
+def _priced_order(state: Conversation) -> tuple[dict[str, str], dict[str, str]]:
+    keys = {"tariff", "equipment", "venue"}
+    if not get_profile().sound_rental:
+        keys.update({"event", "guests", "date"})
     return (
-        state.details.get("tariff"),
-        state.details.get("equipment"),
-        state.details.get("venue"),
+        {key: state.details[key] for key in keys if key in state.details},
         {service: choice for service, choice in state.services.items() if choice != "нет"},
     )
 
