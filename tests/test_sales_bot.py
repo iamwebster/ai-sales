@@ -21,6 +21,7 @@ from requests.exceptions import Timeout
 
 import main
 from bot import dialog, handlers, sheets
+from bot.profile import get_profile
 from bot.storage import Conversation, Store
 
 
@@ -38,6 +39,12 @@ def model_client(create):
 
 
 class DialogTests(unittest.IsolatedAsyncioTestCase):
+    def test_custom_profile_requires_a_welcome_file(self):
+        with TemporaryDirectory() as directory, patch.dict(os.environ, BOT_PROFILE_DIR=directory):
+            (Path(directory) / "prompt.md").write_text("Консультируй по прайсу.", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "welcome.txt"):
+                get_profile()
+
     async def test_sdk_retries_a_connection_failure_and_dialog_retries_an_embedded_error(self):
         requests = []
 
@@ -276,6 +283,62 @@ class DeliveryTests(StorageTestCase):
         else:
             await handlers._respond(message, text)
 
+    async def test_custom_profile_uses_its_greeting_prompt_and_catalog(self):
+        welcome = "Химчистка мебели & ковров. Сколько предметов нужно почистить?"
+        prompt = "Подбирай химчистку мебели. Фигурные скобки {дословно}."
+        rows = [
+            {"Категория": "Услуга", "Позиция": "Химчистка стула", "Цена, ₽": "500"},
+            {"Категория": "Доплата", "Позиция": "Доставка на дом", "Цена, ₽": "1000"},
+        ]
+        sheet = SimpleNamespace(id="test", sheet1=SimpleNamespace(get_all_records=Mock(return_value=rows)))
+        message = SimpleNamespace(chat=SimpleNamespace(id=7), from_user=SimpleNamespace(id=7), answer=self.answer)
+        self.create.side_effect = [
+            model_response(
+                action="consult", scope="current", details={"notes": "Химчистка четырёх стульев"},
+                tariff="Химчистка стула", quote=[{"name": "Химчистка, 4 стула", "amount": 2000}],
+                offer_handoff=True,
+            ),
+            model_response(action="consult", scope="current", offer_handoff=True),
+        ]
+        with (
+            TemporaryDirectory() as directory,
+            patch.dict(os.environ, BOT_PROFILE_DIR=directory, GOOGLE_SHEETS_ID="test"),
+            patch.object(sheets, "_spreadsheet", sheet),
+        ):
+            (Path(directory) / "prompt.md").write_text(prompt, encoding="utf-8")
+            (Path(directory) / "welcome.txt").write_text(welcome, encoding="utf-8")
+            catalog = sheets._read_tariffs()
+            self.assertEqual(list(catalog.services), ["Доставка на дом"])
+            with patch.object(dialog, "get_tariffs", return_value=catalog):
+                await handlers.start(message)
+                self.assertEqual(self.answer.await_args.args[0], welcome)
+                self.assertIsNone(self.answer.await_args.kwargs["parse_mode"])
+                await self.respond(1, "4")
+                messages = self.create.await_args.kwargs["messages"]
+                system = messages[0]["content"][0]["text"]
+                self.assertIn(prompt, system)
+                self.assertIn("Химчистка стула", system)
+                self.assertNotIn("микрофон", system)
+                self.assertEqual(messages[1], {"role": "assistant", "content": welcome})
+                self.assertIn("Доставка на дом - 1000 ₽. Добавить к заказу?", self.answer.await_args.args[0])
+                self.assertNotIn("guests", Store().load(7).details)
+
+                await self.respond(2, "Нет")
+                self.assertEqual(Store().load(7).services, {"Доставка на дом": "нет"})
+                await self.respond(3, "Да")
+                await self.respond(4, "+79991234567")
+                self.send.assert_awaited_once()
+                self.assertIn("Химчистка, 4 стула - 2 000 ₽", self.send.await_args.args[1])
+
+                number = Store().load(7).submitted_id
+                callback = SimpleNamespace(
+                    data=f"{handlers.NEW_REQUEST}{number}", from_user=message.from_user,
+                    message=message, answer=AsyncMock(),
+                )
+                await handlers.new_request(callback)
+                self.assertEqual(self.answer.await_args.args[0], welcome)
+                self.assertEqual(Store().load(7).history, [{"role": "assistant", "content": welcome}])
+
     async def test_pickup_question_waits_for_phone_and_sends_after_manual_entry(self):
         self.create.side_effect = [
             model_response(action="consult", reply="Могу уточнить самовывоз у менеджера."),
@@ -473,7 +536,7 @@ class DeliveryTests(StorageTestCase):
 
     async def test_returning_customer_can_consult_and_open_a_new_request(self):
         store = Store()
-        state = Conversation(history=[{"role": "assistant", "content": handlers.WELCOME_MESSAGE}])
+        state = Conversation(history=[{"role": "assistant", "content": get_profile().welcome}])
         old_lead = store.prepare(7, 90, state, {"event": "Свадьба", "phone": "+79990000000"})
         store.finish(7, old_lead, "sent", state)
         opening = (
@@ -721,12 +784,12 @@ class DeliveryTests(StorageTestCase):
         )
         await handlers.start(command)
         self.assertEqual(store.load(7), Conversation(
-            history=[{"role": "assistant", "content": handlers.WELCOME_MESSAGE}],
+            history=[{"role": "assistant", "content": get_profile().welcome}],
         ))
         self.create.return_value = model_response(action="consult", reply="Какой формат мероприятия планируете?")
         await self.respond(91, "Подбираю звук на корпоратив")
         messages = self.create.await_args.kwargs["messages"]
-        self.assertEqual(messages[1], {"role": "assistant", "content": handlers.WELCOME_MESSAGE})
+        self.assertEqual(messages[1], {"role": "assistant", "content": get_profile().welcome})
         self.assertNotIn("Стар", str(messages))
         self.assertEqual([item.id for item in store.recent(7, None, None)], [old_lead.id])
 
@@ -780,7 +843,7 @@ class DeliveryTests(StorageTestCase):
         self.assertEqual(self.answer.await_args.args[0], handlers.CLARIFY_REFERENCE)
 
     async def test_opening_guest_count_does_not_depend_on_openrouter(self):
-        state = Conversation(history=[{"role": "assistant", "content": handlers.WELCOME_MESSAGE}])
+        state = Conversation(history=[{"role": "assistant", "content": get_profile().welcome}])
         Store().save(7, state)
         await self.respond(1, "Здравствуйте, 25")
 
@@ -908,7 +971,7 @@ class DeliveryTests(StorageTestCase):
         )
         await handlers.new_request(callback)
         callback.answer.assert_awaited_once_with()
-        self.assertEqual(self.answer.await_args.args[0], handlers.WELCOME_MESSAGE)
+        self.assertEqual(self.answer.await_args.args[0], get_profile().welcome)
         await self.respond(4, "Ещё одно мероприятие, 10 января, 20 гостей")
         messages = self.create.await_args.kwargs["messages"]
         self.assertNotIn("25 декабря", str(messages))
@@ -1026,6 +1089,7 @@ class DeliveryTests(StorageTestCase):
         result = await asyncio.to_thread(
             subprocess.run,
             [sys.executable, "-c", """
+from bot.profile import get_profile
 from bot.storage import Store
 store = Store()
 state = store.load(7)
@@ -1172,7 +1236,7 @@ class RoutingTests(StorageTestCase):
                 },
             }))
             self.assertEqual(Store().load(10), Conversation(
-                history=[{"role": "assistant", "content": handlers.WELCOME_MESSAGE}],
+                history=[{"role": "assistant", "content": get_profile().welcome}],
             ))
             await bot.session.close()
 
@@ -1193,11 +1257,11 @@ class RoutingTests(StorageTestCase):
 
         private_answers = [text for chat_id, text in sent if chat_id == 10]
         self.assertEqual(private_answers[:3], [
-            handlers.WELCOME_MESSAGE,
+            get_profile().welcome,
             "Ответ: Первый. Какой формат планируете?",
             "Ответ: Голос. Какой формат планируете?",
         ])
         self.assertTrue(private_answers[3].startswith("Диалог и черновик сброшены"))
-        self.assertEqual(private_answers[4], handlers.WELCOME_MESSAGE)
+        self.assertEqual(private_answers[4], get_profile().welcome)
         self.assertEqual(callbacks, ["new-request-button"])
         self.assertEqual(received, ["Первый", "Другой", "Голос"])

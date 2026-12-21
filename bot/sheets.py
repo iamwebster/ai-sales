@@ -10,6 +10,8 @@ from google.auth.exceptions import TransportError
 from google.oauth2.service_account import Credentials
 from requests.exceptions import ConnectionError, Timeout
 
+from bot.profile import get_profile
+
 logger = logging.getLogger(__name__)
 
 SCOPES = [
@@ -45,6 +47,8 @@ def _get_client() -> gspread.Client:
 
 
 def service_name(text: str) -> str:
+    if not get_profile().sound_rental:
+        return ""
     text = text.casefold().replace("ё", "е")
     if re.search(r"достав|привез|привоз|самовывоз", text):
         return "доставка"
@@ -59,6 +63,7 @@ def service_name(text: str) -> str:
 
 def _read_tariffs() -> TariffCatalog:
     global _spreadsheet
+    sound_rental = get_profile().sound_rental
     spreadsheet_id = os.environ["GOOGLE_SHEETS_ID"]
     if _spreadsheet is None or _spreadsheet.id != spreadsheet_id:
         _spreadsheet = _get_client().open_by_key(spreadsheet_id)
@@ -80,7 +85,7 @@ def _read_tariffs() -> TariffCatalog:
         category = str(row.get(headers.get("категория"), "")).strip().casefold()
         if category == "доплата":
             # Overtime is a pricing condition. Both delivery zones share one choice.
-            if not re.search(r"дополнительный час|дольше .*час", name, re.I):
+            if not sound_rental or not re.search(r"дополнительный час|дольше .*час", name, re.I):
                 key = service_name(name) or name
                 price = row.get(headers.get("цена, ₽"))
                 unit = row.get(headers.get("единица"))

@@ -12,6 +12,7 @@ from dotenv import load_dotenv
 
 from bot import chatgpt, dialog
 from bot.handlers import router
+from bot.profile import get_profile
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
@@ -31,6 +32,8 @@ async def main() -> None:
     group_id = os.environ["GROUP_ID"]
     if not re.fullmatch(r"-[0-9]+", group_id) or int(group_id) >= 0:
         raise RuntimeError(f"GROUP_ID должен быть отрицательным числом, получено: {group_id!r}")
+
+    get_profile()
 
     if provider == "chatgpt_subscription":
         model = await chatgpt.local_session.prepare()

@@ -17,15 +17,11 @@ from aiogram.types import (
 )
 from openai import APIError
 from bot import chatgpt, dialog, sheets, transcribe
+from bot.profile import get_profile
 from bot.storage import Conversation, Delivery, PendingDelivery, Store
 
 logger = logging.getLogger(__name__)
 router = Router()
-
-WELCOME_MESSAGE = (
-    "Здравствуйте. Помогу подобрать звуковое оборудование для вашего мероприятия и сориентирую по стоимости.\n\n"
-    "Сколько гостей вы ожидаете?"
-)
 
 REQUEST_FAILED = "Произошла ошибка. Попробуйте повторить сообщение чуть позже."
 ASK_PHONE = (
@@ -83,17 +79,19 @@ def _new_request_button(submitted_id: int) -> InlineKeyboardMarkup:
 async def _reply_if_submitted(message: Message, state: Conversation) -> bool:
     if state.submitted_id is None:
         return False
+    next_request = "Для другого мероприятия" if get_profile().sound_rental else "Для нового заказа"
     await message.answer(
-        f"Заявка №{state.submitted_id} уже передана менеджеру. Для другого мероприятия нажмите «Новая заявка».",
+        f"Заявка №{state.submitted_id} уже передана менеджеру. {next_request} нажмите «Новая заявка».",
         reply_markup=_new_request_button(state.submitted_id),
     )
     return True
 
 
 async def _start_request(message: Message) -> None:
-    state = Conversation(history=[{"role": "assistant", "content": WELCOME_MESSAGE}])
+    welcome = get_profile().welcome
+    state = Conversation(history=[{"role": "assistant", "content": welcome}])
     await asyncio.to_thread(Store().save, message.chat.id, state)
-    await message.answer(WELCOME_MESSAGE, reply_markup=ReplyKeyboardRemove())
+    await message.answer(welcome, parse_mode=None, reply_markup=ReplyKeyboardRemove())
 
 
 @router.message(CommandStart(), F.chat.type == ChatType.PRIVATE)
@@ -249,9 +247,12 @@ def _priced_order(state: Conversation) -> tuple[str | None, str | None, str | No
 async def _reply(
     message: Message, text: str, store: Store, state: Conversation, attempt: Delivery | None, phone: str | None,
 ) -> str | None:
-    if not state.draft_id and state.history == [
-        {"role": "assistant", "content": WELCOME_MESSAGE},
-    ]:
+    profile = get_profile()
+    if (
+        profile.sound_rental and not state.draft_id
+        and profile.welcome.endswith("Сколько гостей вы ожидаете?")
+        and state.history == [{"role": "assistant", "content": profile.welcome}]
+    ):
         if guests := GUEST_COUNT.fullmatch(text.strip()):
             state.start_draft()
             state.details["guests"] = guests[1]
@@ -332,7 +333,8 @@ async def _reply(
             return reply
         if decision.next_question and "?" in decision.next_question:
             question = dialog.telegram_html(decision.next_question.strip())
-            separator = " " if dialog.GUEST_COUNT_ACKNOWLEDGEMENT.fullmatch(reply) else "\n\n"
+            guest_acknowledgement = profile.sound_rental and dialog.GUEST_COUNT_ACKNOWLEDGEMENT.fullmatch(reply)
+            separator = " " if guest_acknowledgement else "\n\n"
             return separator.join(filter(None, (reply, question)))
         if state.option_question and (decision.option_question or decision.offer_handoff):
             question = dialog.telegram_html(state.option_question)
@@ -401,7 +403,7 @@ async def _respond(message: Message, text: str) -> None:
                 if state.draft_id is None:
                     state.start_draft()
                 state.details["phone"] = phone
-                reply = "Номер телефона сохранила. Чем могу помочь?"
+                reply = "Номер телефона сохранён. Чем могу помочь?"
         else:
             reply = await _reply(message, text, store, state, attempt, phone)
         if reply is None:
