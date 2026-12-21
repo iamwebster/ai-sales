@@ -790,8 +790,50 @@ class DeliveryTests(StorageTestCase):
         self.assertIn("Какой формат мероприятия", self.answer.await_args.args[0])
         self.assertEqual(Store().load(7).details["guests"], "25")
 
+    async def test_question_only_response_saves_guest_count_without_retry(self):
+        question = "Какой формат мероприятия планируете?"
+        self.create.return_value = model_response(
+            action="consult", scope="current", reply=" ", next_question=question,
+            details={"guests": "25"},
+        )
+
+        await self.respond(1, "На мероприятии будет 25 гостей")
+
+        self.create.assert_awaited_once()
+        self.answer.assert_awaited_once_with(question)
+        self.assertEqual(Store().load(7).details["guests"], "25")
+
+    async def test_option_question_only_response_is_shown_and_saved(self):
+        question = "Нужна доставка?"
+        self.create.return_value = model_response(
+            action="consult", scope="current", option_question=question, option_service="доставка",
+        )
+
+        await self.respond(1, "Как получить аппаратуру?")
+
+        self.create.assert_awaited_once()
+        self.answer.assert_awaited_once_with(question)
+        saved = Store().load(7)
+        self.assertEqual(saved.option_question, question)
+        self.assertEqual(saved.option_service, "доставка")
+
+    async def test_handoff_only_response_shows_the_saved_quote(self):
+        state = Conversation()
+        state.start_draft()
+        quote = "Комплект Бизнес - 6 000 ₽"
+        state.details.update(tariff="Бизнес", quote=quote)
+        Store().save(7, state)
+        self.create.return_value = model_response(action="consult", scope="current", offer_handoff=True)
+
+        await self.respond(1, "Комплект подходит")
+
+        self.create.assert_awaited_once()
+        self.answer.assert_awaited_once_with(f"{quote}\n\n{handlers.OFFER_HANDOFF}")
+        self.assertTrue(Store().load(7).handoff_offered)
+        self.send.assert_not_awaited()
+
     async def test_invalid_model_response_retries_without_losing_guest_count(self):
-        first = model_response(action="consult", reply=" ")
+        first = model_response(action="consult", reply=" ", quote=[])
         first.id = "gen-first"
         reply = "Поняла, 25 человек. Какой формат мероприятия планируете?"
         self.create.side_effect = [
@@ -807,7 +849,10 @@ class DeliveryTests(StorageTestCase):
 
         self.assertIn("reason=empty_reply generation_id=gen-first", logs.output[0])
         self.assertEqual(self.create.await_count, 2)
-        self.assertEqual(self.create.await_args_list[0], self.create.await_args_list[1])
+        original, retry = (call.kwargs["messages"] for call in self.create.await_args_list)
+        self.assertEqual(retry[1:], original[1:])
+        self.assertEqual(retry[0]["content"][:-1], original[0]["content"])
+        self.assertIn("Ответь на последнее сообщение клиента заново", retry[0]["content"][-1]["text"])
         self.answer.assert_awaited_once_with(reply)
         self.send.assert_not_awaited()
         saved = Store().load(7)

@@ -333,24 +333,24 @@ async def _reply(
         if decision.next_question and "?" in decision.next_question:
             question = dialog.telegram_html(decision.next_question.strip())
             separator = " " if dialog.GUEST_COUNT_ACKNOWLEDGEMENT.fullmatch(reply) else "\n\n"
-            return f"{reply}{separator}{question}"
+            return separator.join(filter(None, (reply, question)))
         if state.option_question and (decision.option_question or decision.offer_handoff):
-            return f"{reply}\n\n{dialog.telegram_html(state.option_question)}"
-        if state.draft_id and decision.offer_handoff:
+            question = dialog.telegram_html(state.option_question)
+        elif state.draft_id and decision.offer_handoff:
             if not quote and (saved_quote := state.details.get("quote")):
-                reply = f"{reply}\n\n{escape(saved_quote)}"
+                reply = "\n\n".join(filter(None, (reply, escape(saved_quote))))
             state.handoff_offered = True
-            return f"{reply}\n\n{OFFER_HANDOFF}"
-        if state.pending_delivery:
-            return f"{reply}\n\n{ASK_PHONE}"
-        if state.option_question:
+            question = OFFER_HANDOFF
+        elif state.pending_delivery:
+            question = ASK_PHONE
+        elif state.option_question:
             question = dialog.telegram_html(state.option_question)
         elif decision.scope != "none" and state.details.get("tariff"):
             state.handoff_offered = True
             question = OFFER_HANDOFF
         else:
             return reply
-        return f"{reply}\n\n{question}"
+        return "\n\n".join(filter(None, (reply, question)))
 
     if unknown_tariff:
         return "Какой вариант вы хотите передать менеджеру?"
