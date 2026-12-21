@@ -12,6 +12,7 @@ from openai import APIError, AsyncOpenAI
 from openai.types.chat import ChatCompletion
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from bot import chatgpt
 from bot.storage import Conversation
 from bot.sheets import TariffCatalog, get_tariffs, service_name
 
@@ -163,7 +164,7 @@ class Decision(BaseModel):
         )
 
 
-def _openrouter_schema() -> dict:
+def _decision_schema(*, strict: bool = False) -> dict:
     schema = Decision.model_json_schema()
     nodes = [schema]
     while nodes:
@@ -172,6 +173,10 @@ def _openrouter_schema() -> dict:
         # Decision.model_validate_json still enforces the original constraints.
         for keyword in ("minLength", "maxLength", "maxItems", "minimum", "pattern"):
             node.pop(keyword, None)
+        if strict:
+            node.pop("default", None)
+            if "properties" in node:
+                node["required"] = list(node["properties"])
         nodes.extend(node.get("$defs", {}).values())
         nodes.extend(node.get("properties", {}).values())
         nodes.extend(node.get("anyOf", []))
@@ -272,6 +277,17 @@ def _get_client() -> AsyncOpenAI:
     return _client
 
 
+def model_provider() -> str:
+    provider = os.environ.get("LLM_PROVIDER", "openrouter").strip().lower()
+    if provider not in ("openrouter", "chatgpt_subscription"):
+        raise RuntimeError("LLM_PROVIDER должен быть openrouter или chatgpt_subscription.")
+    return provider
+
+
+def model_provider_name() -> str:
+    return "ChatGPT (подписка)" if model_provider() == "chatgpt_subscription" else "OpenRouter"
+
+
 class CompletionError(RuntimeError):
     def __init__(self, reason: str, generation_id: str | None, *, retryable: bool = True):
         super().__init__(reason)
@@ -296,7 +312,10 @@ def _read_decision(response: ChatCompletion) -> Decision:
         raise CompletionError("refused", generation_id, retryable=False)
     if finish_reason == "length":
         raise CompletionError("truncated", generation_id)
-    content = getattr(message, "content", None)
+    return _validate_decision(getattr(message, "content", None), generation_id)
+
+
+def _validate_decision(content: str | None, generation_id: str | None) -> Decision:
     if not isinstance(content, str) or not content.strip():
         raise CompletionError("empty_content", generation_id)
 
@@ -307,6 +326,65 @@ def _read_decision(response: ChatCompletion) -> Decision:
     if decision.action == "consult" and not (decision.reply.strip() or decision.quote):
         raise CompletionError("empty_reply", generation_id)
     return decision
+
+
+async def _chatgpt_decision(messages: list[dict]) -> Decision:
+    token = await chatgpt.local_session.access_token()
+    system, *history = messages
+    instructions = "\n\n".join([
+        *(part["text"] for part in system["content"]),
+        "В JSON укажи все ключи схемы. Для неизменившихся или неизвестных полей внутри details "
+        "укажи null. Пустую строку там используй только для очистки ранее сохранённого поля.",
+    ])
+    async with AsyncOpenAI(api_key=token, base_url=chatgpt.API_URL, timeout=60.0, max_retries=0) as client:
+        stream = await client.responses.create(
+            model=chatgpt.local_session.model,
+            instructions=instructions,
+            input=history,
+            max_output_tokens=4096,
+            text={"format": {
+                "type": "json_schema", "name": "sales_decision", "strict": True,
+                "schema": _decision_schema(strict=True),
+            }},
+            store=False,
+            stream=True,
+        )
+        async with stream:
+            async for event in stream:
+                if event.type == "response.failed":
+                    error = event.response.error
+                    raise CompletionError(
+                        error.code if error else "provider_error", event.response.id, retryable=False,
+                    )
+                if event.type == "response.incomplete":
+                    details = event.response.incomplete_details
+                    if details and details.reason == "content_filter":
+                        raise CompletionError("refused", event.response.id, retryable=False)
+                    raise CompletionError("truncated", event.response.id)
+                if event.type == "response.refusal.done":
+                    raise CompletionError("refused", None, retryable=False)
+                if event.type == "response.completed":
+                    return _validate_decision(event.response.output_text, event.response.id)
+    raise CompletionError("stream_incomplete", None)
+
+
+async def _request_decision(messages: list[dict], *, retry: bool = False) -> Decision:
+    if model_provider() == "chatgpt_subscription":
+        return await _chatgpt_decision(messages)
+    client = _get_client()
+    if retry:
+        client = client.with_options(max_retries=0)
+    response = await client.chat.completions.create(
+        model="anthropic/claude-sonnet-4.6",
+        max_completion_tokens=MAX_COMPLETION_TOKENS,
+        response_format={
+            "type": "json_schema",
+            "json_schema": {"name": "sales_decision", "schema": _decision_schema()},
+        },
+        extra_body={"provider": {"require_parameters": True}},
+        messages=messages,
+    )
+    return _read_decision(response)
 
 
 def _explicit_choice(text: str, pending: str) -> tuple[str, str] | None:
@@ -446,36 +524,24 @@ async def chat(state: Conversation, user_message: str) -> tuple[Decision, str | 
         "открытый вопрос о допуслуге": None if pending in known else state.option_question or None,
     }
     model_started = perf_counter()
-    client = _get_client()
-    request = dict(
-        model="anthropic/claude-sonnet-4.6",
-        max_completion_tokens=MAX_COMPLETION_TOKENS,
-        response_format={
-            "type": "json_schema",
-            "json_schema": {"name": "sales_decision", "schema": _openrouter_schema()},
-        },
-        extra_body={"provider": {"require_parameters": True}},
-        messages=[
-            {"role": "system", "content": [
-                {"type": "text", "text": system, "cache_control": {"type": "ephemeral"}},
-                {"type": "text", "text": "\n\nСохранённые данные (JSON): "
-                 + json.dumps(context, ensure_ascii=False)},
-            ]},
-            *state.history[-(MAX_HISTORY - 1):],
-            {"role": "user", "content": user_message},
-        ],
-    )
+    messages = [
+        {"role": "system", "content": [
+            {"type": "text", "text": system, "cache_control": {"type": "ephemeral"}},
+            {"type": "text", "text": "\n\nСохранённые данные (JSON): "
+             + json.dumps(context, ensure_ascii=False)},
+        ]},
+        *state.history[-(MAX_HISTORY - 1):],
+        {"role": "user", "content": user_message},
+    ]
     try:
-        decision = _read_decision(await client.chat.completions.create(**request))
+        decision = await _request_decision(messages)
     except CompletionError as error:
         if not error.retryable:
             raise
-        logger.warning("Повтор запроса к OpenRouter: reason=%s generation_id=%s",
-                       error.reason, error.generation_id)
+        logger.warning("Повтор запроса к %s: reason=%s generation_id=%s",
+                       model_provider_name(), error.reason, error.generation_id)
         await asyncio.sleep(0.5)
-        # The first call lets the SDK retry HTTP and network errors.
-        retry_client = client.with_options(max_retries=0)
-        decision = _read_decision(await retry_client.chat.completions.create(**request))
+        decision = await _request_decision(messages, retry=True)
 
     _resolve_options(decision, state, tariffs, explicit)
     assistant_asked_question = bool(
@@ -495,7 +561,6 @@ async def chat(state: Conversation, user_message: str) -> tuple[Decision, str | 
         and not open_option and not decision.has_follow_up()
     )
     if needs_follow_up:
-        messages = request["messages"]
         system_content = [
             *messages[0]["content"],
             {"type": "text", "text": (
@@ -513,10 +578,9 @@ async def chat(state: Conversation, user_message: str) -> tuple[Decision, str | 
                 + json.dumps([line.model_dump(mode="json") for line in decision.quote], ensure_ascii=False)
             )})
         try:
-            retry_client = client.with_options(max_retries=0)
-            revised = _read_decision(await retry_client.chat.completions.create(
-                **{**request, "messages": [{**messages[0], "content": system_content}, *messages[1:]]},
-            ))
+            revised = await _request_decision(
+                [{**messages[0], "content": system_content}, *messages[1:]], retry=True,
+            )
             if revised.scope != "new" and decision.scope != "new":
                 revised.service_answers = decision.service_answers + revised.service_answers
                 revised.details = decision.details.model_copy(update=revised.details.model_dump(exclude_none=True))
@@ -528,7 +592,7 @@ async def chat(state: Conversation, user_message: str) -> tuple[Decision, str | 
                 decision = revised
                 if decision.scope == "none":
                     decision.scope = "current"
-        except (APIError, CompletionError) as error:
+        except (APIError, CompletionError, chatgpt.SessionError) as error:
             logger.warning("Не удалось дополнить ответ следующим вопросом: %s", type(error).__name__)
 
     logger.info("Ответ модели за %.2f с, получение прайса за %.2f с",

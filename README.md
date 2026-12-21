@@ -40,7 +40,8 @@ google_credentials.json  # Service account ключ (в .gitignore, не в ре
 
 ```
 BOT_TOKEN=            # Telegram bot token (BotFather)
-OPENROUTER_API_KEY=   # API ключ OpenRouter
+LLM_PROVIDER=openrouter  # openrouter или chatgpt_subscription
+OPENROUTER_API_KEY=   # API ключ для режима openrouter
 GROQ_API_KEY=         # API ключ Groq (транскрибация голоса)
 GOOGLE_SHEETS_ID=     # ID Google таблицы из URL
 GROUP_ID=             # Telegram ID группы для получения заявок (отрицательное число)
@@ -67,6 +68,16 @@ uv run main.py
 ```
 
 Локальные регрессионные тесты с заглушками внешних сервисов запускаются через `uv run python -m unittest discover -s tests`.
+
+## Локальная проверка через подписку ChatGPT
+
+1. Поставьте `LLM_PROVIDER=chatgpt_subscription` в `.env` и запустите `uv run main.py` на компьютере с браузером.
+2. При первом запуске войдите в ChatGPT в открывшемся браузере и разрешите **AI Sales Bot** использовать ваш план.
+3. Отправьте боту тестовое сообщение в Telegram. Локальная сессия сохранится в `.chatgpt-session.json`, поэтому повторный запуск обычно обходится без входа. Для повторной авторизации остановите бота, выполните `uv run main.py --chatgpt-login` и запустите его снова.
+
+Режим меняет провайдера текстовых ответов. Прайс берётся из Google Sheets, голосовые сообщения распознаёт Groq, а заявки идут в настроенную группу Telegram. Запросы к модели используют лимит ChatGPT, включая запросы от других людей, если они напишут этому Telegram-боту. Для возврата на Claude задайте `LLM_PROVIDER=openrouter` и перезапустите бот.
+
+Модель задаётся в `.env` через `CHATGPT_MODEL=gpt-6.2-sol`. Чтобы выбрать другую, выполните `uv run main.py --chatgpt-models`, скопируйте идентификатор из списка в `CHATGPT_MODEL` и перезапустите бота. Если оставить поле пустым, бот попробует выбрать из доступных по подписке GPT-6.2 Sol, GPT-6 Luna или GPT-6.1 Terra в этом порядке.
 
 ## Память, заявки и уточнения
 
@@ -122,5 +133,5 @@ uv run main.py
 - Промпт просит модель опираться на данные из Sheets и передавать вопросы о скидках менеджеру
 - Модель возвращает структурированное решение. Перед отправкой обработчик проверяет выбранный тариф по каталогу, а номер заявки — по данным этого Telegram-пользователя.
 - Бот поддерживает в ответах HTML-теги `<b>` и `<i>`, конвертирует базовый Markdown и экранирует остальную разметку
-- При старте валидируются все обязательные переменные окружения (`BOT_TOKEN`, `OPENROUTER_API_KEY`, `GROQ_API_KEY`, `GOOGLE_SHEETS_ID`, `GROUP_ID`)
+- При старте валидируются `BOT_TOKEN`, `GROQ_API_KEY`, `GOOGLE_SHEETS_ID` и `GROUP_ID`. В режиме OpenRouter также требуется `OPENROUTER_API_KEY`.
 - Google Sheets читается в отдельном потоке. При временной ошибке бот использует предыдущий каталог, если он есть, и выдерживает паузу перед повторным чтением

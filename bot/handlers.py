@@ -16,7 +16,7 @@ from aiogram.types import (
     ReplyKeyboardMarkup, ReplyKeyboardRemove,
 )
 from openai import APIError
-from bot import dialog, sheets, transcribe
+from bot import chatgpt, dialog, sheets, transcribe
 from bot.storage import Conversation, Delivery, PendingDelivery, Store
 
 logger = logging.getLogger(__name__)
@@ -417,13 +417,17 @@ async def _respond(message: Message, text: str) -> None:
         elif pending and markup is None:
             markup = ReplyKeyboardRemove()
     except dialog.CompletionError as error:
-        logger.error("Ошибка ответа OpenRouter: message_id=%s reason=%s generation_id=%s",
-                     message.message_id, error.reason, error.generation_id)
+        logger.error("Ошибка ответа %s: message_id=%s reason=%s generation_id=%s",
+                     dialog.model_provider_name(), message.message_id, error.reason, error.generation_id)
         reply = REQUEST_FAILED
     except APIError as error:
-        logger.error("Ошибка запроса к OpenRouter: message_id=%s type=%s status=%s request_id=%s",
-                     message.message_id, type(error).__name__,
-                     getattr(error, "status_code", None), getattr(error, "request_id", None))
+        logger.error("Ошибка запроса к %s: message_id=%s type=%s status=%s request_id=%s code=%s",
+                     dialog.model_provider_name(), message.message_id, type(error).__name__,
+                     getattr(error, "status_code", None), getattr(error, "request_id", None),
+                     getattr(error, "code", None))
+        reply = REQUEST_FAILED
+    except chatgpt.SessionError as error:
+        logger.error("Ошибка сессии ChatGPT: message_id=%s reason=%s", message.message_id, error)
         reply = REQUEST_FAILED
     except Exception as error:
         origin = traceback.extract_tb(error.__traceback__)[-1]
