@@ -283,6 +283,40 @@ class DeliveryTests(StorageTestCase):
         else:
             await handlers._respond(message, text)
 
+    async def test_example_profiles_send_their_own_fields_to_manager(self):
+        for user, (profile, field, label) in enumerate([
+            ("websites", "event", "Цель сайта"),
+            ("kitchens", "guests", "Погонные метры"),
+            ("freight", "venue", "Маршрут"),
+            ("sound-rental", "guests", "Количество гостей"),
+            ("template", "equipment", "Состав заказа"),
+        ], 1):
+            with self.subTest(profile=profile), patch.dict(
+                os.environ, BOT_PROFILE_DIR=f"profiles/{profile}", BOT_PRICE_FILE="prices.csv", GOOGLE_SHEETS_ID="",
+            ):
+                catalog = sheets._read_tariffs()
+                self.assertTrue(catalog.services)
+                self.create.return_value = model_response(
+                    action="submit", scope="current", direct_request=True, details={field: "Тест"},
+                    tariff=catalog.names[0],
+                )
+                with patch.object(dialog, "get_tariffs", return_value=catalog):
+                    await self.respond(1, "Передайте менеджеру. Телефон +79991234567", user_id=user)
+                messages = self.create.await_args.kwargs["messages"]
+                system = messages[0]["content"][0]["text"]
+                self.assertIn(get_profile().prompt, system)
+                self.assertIn(catalog.names[0], system)
+                self.assertEqual(get_profile().sound_rental, profile == "sound-rental")
+                self.assertIn(f"<b>{label}:</b> Тест", self.send.await_args.args[1])
+                self.assertIsNotNone(Store().load(user).submitted_id)
+
+    async def test_voice_disabled_does_not_download_audio(self):
+        message = SimpleNamespace(from_user=SimpleNamespace(id=7), answer=self.answer, bot=AsyncMock())
+        with patch.dict(os.environ, GROQ_API_KEY=""):
+            await handlers.handle_voice(message)
+        message.bot.get_file.assert_not_called()
+        self.assertIn("отключены", self.answer.await_args.args[0])
+
     async def test_custom_profile_uses_its_greeting_prompt_and_catalog(self):
         welcome = "Химчистка мебели & ковров. Сколько предметов нужно почистить?"
         prompt = "Подбирай химчистку мебели. Фигурные скобки {дословно}."

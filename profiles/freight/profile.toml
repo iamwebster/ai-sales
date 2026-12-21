@@ -1,0 +1,6 @@
+[labels]
+event = "Груз"
+venue = "Маршрут"
+equipment = "Вес и габариты"
+guests = "Число грузчиков"
+tariff = "Машина"
