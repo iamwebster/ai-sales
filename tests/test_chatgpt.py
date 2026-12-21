@@ -48,7 +48,11 @@ class ChatGPTTests(unittest.IsolatedAsyncioTestCase):
             "GOOGLE_SHEETS_ID": "fake", "GROUP_ID": "-123",
         }
         with (
-            patch.dict(os.environ, env, clear=True),
+            TemporaryDirectory() as directory,
+            patch.dict(os.environ, {
+                **env, "BOT_DB_PATH": str(Path(directory) / "test.sqlite3"),
+            }, clear=True),
+            patch.object(sheets, "get_tariffs", return_value=sheets.TariffCatalog("Тест", ("Тест",))),
             patch.object(main, "load_dotenv"),
             patch.object(main, "router", Router()),
             patch.object(chatgpt.local_session, "prepare", return_value="test-model") as prepare,

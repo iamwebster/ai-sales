@@ -1247,6 +1247,7 @@ class RoutingTests(StorageTestCase):
         with (
             patch.dict(os.environ, env),
             patch.object(main, "load_dotenv"),
+            patch.object(sheets, "get_tariffs", return_value=sheets.TariffCatalog("Тест", ("Тест",))),
             patch.object(Dispatcher, "start_polling", polling),
             patch.object(Bot, "__call__", telegram_call),
             patch.object(Bot, "download_file", new_callable=AsyncMock, return_value=BytesIO(b"audio")),

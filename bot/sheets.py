@@ -1,4 +1,5 @@
 import asyncio
+import csv
 import logging
 import os
 import re
@@ -10,7 +11,7 @@ from google.auth.exceptions import TransportError
 from google.oauth2.service_account import Credentials
 from requests.exceptions import ConnectionError, Timeout
 
-from bot.profile import get_profile
+from bot.profile import ROOT, get_profile
 
 logger = logging.getLogger(__name__)
 
@@ -40,7 +41,7 @@ NAME_HEADERS = ("тариф", "название тарифа", "позиция",
 def _get_client() -> gspread.Client:
     global _gspread_client
     if _gspread_client is None:
-        creds = Credentials.from_service_account_file("google_credentials.json", scopes=SCOPES)
+        creds = Credentials.from_service_account_file(str(ROOT / "google_credentials.json"), scopes=SCOPES)
         _gspread_client = gspread.authorize(creds)
         _gspread_client.set_timeout((5, 10))
     return _gspread_client
@@ -61,19 +62,48 @@ def service_name(text: str) -> str:
     return ""
 
 
-def _read_tariffs() -> TariffCatalog:
+class CatalogError(RuntimeError):
+    pass
+
+
+def price_file() -> str:
+    return os.getenv("BOT_PRICE_FILE", "").strip()
+
+
+def _read_rows() -> list[dict]:
     global _spreadsheet
-    sound_rental = get_profile().sound_rental
-    spreadsheet_id = os.environ["GOOGLE_SHEETS_ID"]
+    spreadsheet_id = os.getenv("GOOGLE_SHEETS_ID", "").strip()
+    if bool(price_file()) == bool(spreadsheet_id):
+        raise CatalogError("Задайте ровно один источник прайса: BOT_PRICE_FILE или GOOGLE_SHEETS_ID.")
+    if price_file():
+        path = get_profile().directory / price_file()
+        try:
+            with path.open(encoding="utf-8-sig", newline="") as file:
+                reader = csv.DictReader(file, strict=True)
+                keys = [key.strip().casefold() for key in reader.fieldnames or []]
+                if len(keys) < 2 or "" in keys or len(set(keys)) != len(keys):
+                    raise CatalogError(f"{path}: нужны уникальные заголовки и разделитель запятая.")
+                rows = list(reader)
+                if any(None in row or None in row.values() for row in rows):
+                    raise CatalogError(f"{path}: проверьте число колонок и кавычки в CSV.")
+                return rows
+        except (csv.Error, OSError, UnicodeError) as error:
+            raise CatalogError(f"Не удалось прочитать CSV {path}. Проверьте путь, формат и UTF-8.") from error
     if _spreadsheet is None or _spreadsheet.id != spreadsheet_id:
         _spreadsheet = _get_client().open_by_key(spreadsheet_id)
-    sheet = _spreadsheet.sheet1
-    rows = sheet.get_all_records(numericise_ignore=["all"])
-    if not rows:
-        return TariffCatalog("В каталоге сейчас нет доступных тарифов.", ())
+    return _spreadsheet.sheet1.get_all_records(numericise_ignore=["all"])
+
+
+def _read_tariffs() -> TariffCatalog:
+    sound_rental = get_profile().sound_rental
+    rows = _read_rows()
+    if not rows or not rows[0]:
+        raise CatalogError("Прайс пуст. Добавьте заголовки и хотя бы одну основную позицию.")
 
     headers = {str(key).strip().casefold(): key for key in rows[0]}
     name_key = next((headers[key] for key in NAME_HEADERS if key in headers), next(iter(rows[0])))
+    if str(name_key).strip().casefold() in {"категория", "цена", "цена, ₽", "единица", "условия"}:
+        raise CatalogError("Добавьте колонку «Позиция» с названием товара или услуги.")
     lines = []
     names = []
     services = {}
@@ -89,17 +119,22 @@ def _read_tariffs() -> TariffCatalog:
                 key = service_name(name) or name
                 price = row.get(headers.get("цена, ₽"))
                 unit = row.get(headers.get("единица"))
-                cost = f" - {price} ₽" if price else ""
+                cost = f" - {price} ₽" if price is not None and price != "" else ""
                 if cost and unit:
                     cost += f" ({unit})"
+                conditions = row.get(headers.get("условия"))
                 if not cost:
-                    cost = " - " + (row.get(headers.get("условия")) or "стоимость уточнит менеджер")
-                services[key] = services.get(key, "") + f"{name}{cost}. "
+                    cost = " - " + (conditions or "стоимость уточнит менеджер")
+                elif conditions:
+                    cost += f". {conditions}"
+                services[key] = services.get(key, "") + f"{name}{cost.rstrip('.')}. "
         else:
             names.append(name)
         parts = [f"{key}: {value}" for key, value in row.items() if value is not None and value != ""]
         lines.append(" | ".join(parts))
-    description = "\n".join(lines) or "В каталоге сейчас нет доступных тарифов."
+    if not names:
+        raise CatalogError("В прайсе нет основных позиций. Проверьте колонку «Позиция» и категории.")
+    description = "\n".join(lines)
     return TariffCatalog(description, tuple(names), services)
 
 
@@ -123,7 +158,7 @@ async def get_tariffs(*, force_refresh: bool = False) -> TariffCatalog:
                     isinstance(status, int) and (status in {408, 429} or 500 <= status < 600)
                 )
                 retry = _cache is None and attempt == 0 and transient
-                logger.warning("Ошибка чтения Google Sheets: type=%s status=%s retry=%s",
+                logger.warning("Ошибка чтения прайса: type=%s status=%s retry=%s",
                                type(error).__name__, status, retry)
                 if retry:
                     await asyncio.sleep(0.5)

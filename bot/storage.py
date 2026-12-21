@@ -7,6 +7,8 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 
+from bot.profile import ROOT
+
 
 @dataclass
 class PendingDelivery:
@@ -59,7 +61,8 @@ class Delivery:
 
 class Store:
     def __init__(self) -> None:
-        self.path = os.getenv("BOT_DB_PATH", "sales_bot.sqlite3")
+        path = os.getenv("BOT_DB_PATH", "sales_bot.sqlite3").strip()
+        self.path = str(ROOT / path) if path and path != ":memory:" else path
 
     @contextmanager
     def connect(self):

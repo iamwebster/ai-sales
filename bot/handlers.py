@@ -134,12 +134,13 @@ async def refresh_prices(message: Message) -> None:
     if message.chat.id != int(os.environ["GROUP_ID"]):
         return
 
+    source = "CSV" if sheets.price_file() else "Google Sheets"
     try:
         await sheets.get_tariffs(force_refresh=True)
     except Exception:
-        await message.reply("Не удалось обновить прайс из Google Sheets. Попробуйте ещё раз позже.")
+        await message.reply(f"Не удалось обновить прайс из {source}. Попробуйте ещё раз позже.")
     else:
-        await message.reply("Прайс обновлён из Google Sheets.")
+        await message.reply(f"Прайс обновлён из {source}.")
 
 
 async def _notify_admin(message: Message, delivery: Delivery) -> str:
@@ -450,6 +451,9 @@ async def handle_voice(message: Message) -> None:
     state = await asyncio.to_thread(Store().load, message.from_user.id)
     if await _reply_if_submitted(message, state):
         return
+    if not os.getenv("GROQ_API_KEY", "").strip():
+        await message.answer("Голосовые сообщения отключены. Напишите, пожалуйста, текстом.")
+        return
     async with _while_typing(message):
         try:
             file = await message.bot.get_file(message.voice.file_id)
@@ -480,4 +484,7 @@ async def handle_contact(message: Message) -> None:
 async def handle_unsupported(message: Message) -> None:
     state = await asyncio.to_thread(Store().load, message.from_user.id)
     if not await _reply_if_submitted(message, state):
-        await message.answer("Можете написать ваш вопрос текстом или отправить голосовое сообщение?")
+        if os.getenv("GROQ_API_KEY", "").strip():
+            await message.answer("Можете написать ваш вопрос текстом или отправить голосовое сообщение?")
+        else:
+            await message.answer("Напишите, пожалуйста, ваш вопрос текстом.")

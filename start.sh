@@ -1,2 +1,4 @@
-#!/bin/bash
-uv run main.py
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+exec uv run --locked main.py "$@"
